@@ -2,12 +2,14 @@ package push
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/kataras/golog"
 	lark "github.com/larksuite/oapi-sdk-go/v2"
+	"github.com/zema1/watchvuln/grab"
 )
 
 var _ = TextPusher(&Lark{})
@@ -38,26 +40,45 @@ func NewLark(config *LarkConfig) TextPusher {
 	}
 }
 
-func (d *Lark) PushText(s string) error {
+func (d *Lark) send(kind string, message any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)
 	defer cancel()
-	d.log.Infof("sending text %s", s)
-	msg := lark.MessageText{Text: s}
-	resp, err := d.bot.SendMessage(ctx, "text", msg)
+	resp, err := d.bot.SendMessage(ctx, kind, message)
 	if err != nil {
-		return fmt.Errorf("failed to send lark text, %s", err)
+		// Transport errors may include the full webhook URL.
+		return fmt.Errorf("failed to send lark %s (%T)", kind, err)
 	}
-	if resp.CodeError.Code != 0 {
-		return fmt.Errorf("failed to send lark text, %v", resp.CodeError)
+	// The SDK treats an absent code (including {} and null) as success.
+	// Older custom bot endpoints return StatusCode instead of code.
+	var result struct {
+		Code       *int `json:"code"`
+		StatusCode *int `json:"StatusCode"`
+	}
+	if err := json.Unmarshal(resp.RawBody, &result); err != nil || (result.Code == nil && result.StatusCode == nil) {
+		return fmt.Errorf("failed to send lark %s (HTTP %d, missing result code)", kind, resp.StatusCode)
+	}
+	code := resp.CodeError.Code
+	if code == 0 && result.StatusCode != nil {
+		code = *result.StatusCode
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || code != 0 {
+		return fmt.Errorf("failed to send lark %s (HTTP %d, code %d)", kind, resp.StatusCode, code)
 	}
 	return nil
 }
 
-func (d *Lark) PushMarkdown(title, content string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)
-	defer cancel()
+func (d *Lark) PushText(s string) error {
+	d.log.Info("sending text")
+	return d.send("text", lark.MessageText{Text: s})
+}
 
-	d.log.Infof("sending markdown %s", title)
+func (d *Lark) PushVuln(v *grab.VulnInfo) error {
+	d.log.Info("sending advisory card")
+	return d.send("interactive", larkVulnCard(v))
+}
+
+func (d *Lark) PushMarkdown(title, content string) error {
+	d.log.Info("sending markdown")
 	title = strings.ReplaceAll(title, "&nbsp;", "")
 	content = strings.ReplaceAll(content, "&nbsp;", "")
 	msg := &lark.MessageCardDiv{
@@ -69,12 +90,5 @@ func (d *Lark) PushMarkdown(title, content string) error {
 		},
 		Elements: []lark.MessageCardElement{msg},
 	}
-	resp, err := d.bot.SendMessage(ctx, "interactive", card)
-	if err != nil {
-		return fmt.Errorf("failed to send lark markdown, %s", err)
-	}
-	if resp.CodeError.Code != 0 {
-		return fmt.Errorf("failed to send lark markdown, %v", resp.CodeError)
-	}
-	return nil
+	return d.send("interactive", card)
 }

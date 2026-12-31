@@ -1,8 +1,10 @@
 package push
 
 import (
-	"github.com/hashicorp/go-multierror"
 	"time"
+
+	"github.com/hashicorp/go-multierror"
+	"github.com/zema1/watchvuln/grab"
 )
 
 // TextPusher is a type that can push text and markdown messages.
@@ -43,23 +45,32 @@ func NewMultiRawPusherWithInterval(interval time.Duration, pushers ...RawPusher)
 	return &multiPusher{rawPusher: pushers, interval: interval}
 }
 
-func (m *multiPusher) PushText(s string) error {
-	var pushErr *multierror.Error
-	for _, push := range m.textPusher {
-		if err := push.PushText(s); err != nil {
-			pushErr = multierror.Append(pushErr, err)
-		}
-		if m.interval != 0 {
-			time.Sleep(m.interval)
-		}
+// PushVuln lets structured channels render the original alert. Markdown
+// rendering truncates and escapes fields, so give it a private value copy.
+func PushVuln(p TextPusher, v *grab.VulnInfo) error {
+	if structured, ok := p.(interface{ PushVuln(*grab.VulnInfo) error }); ok {
+		return structured.PushVuln(v)
 	}
-	return pushErr.ErrorOrNil()
+	item := *v
+	return p.PushMarkdown(item.Title, RenderVulnInfo(&item))
+}
+
+func (m *multiPusher) PushVuln(v *grab.VulnInfo) error {
+	return m.eachText(func(p TextPusher) error { return PushVuln(p, v) })
+}
+
+func (m *multiPusher) PushText(s string) error {
+	return m.eachText(func(p TextPusher) error { return p.PushText(s) })
 }
 
 func (m *multiPusher) PushMarkdown(title, content string) error {
+	return m.eachText(func(p TextPusher) error { return p.PushMarkdown(title, content) })
+}
+
+func (m *multiPusher) eachText(send func(TextPusher) error) error {
 	var pushErr *multierror.Error
 	for _, push := range m.textPusher {
-		if err := push.PushMarkdown(title, content); err != nil {
+		if err := send(push); err != nil {
 			pushErr = multierror.Append(pushErr, err)
 		}
 		if m.interval != 0 {
