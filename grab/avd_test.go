@@ -52,6 +52,23 @@ func TestAVDList(t *testing.T) {
 	require.False(t, a.IsValuable(&VulnInfo{Severity: Medium}))
 }
 
+func TestAVDHighRiskLevels(t *testing.T) {
+	a := NewAVDCrawler().(*AVDCrawler)
+	a.client.Transport = avdRoundTrip(func(*http.Request) (*http.Response, error) {
+		return avdResponse(200, "application/json", `{"code":200,"data":{"page":1,"total_pages":1,"size":20,"items":[
+            {"avd_id":"AVD-2000-1","display_title":"A","severity":"important","release_time":"2000-01-02"},
+            {"avd_id":"AVD-2000-2","display_title":"B","severity":"critical","release_time":"2000-01-03"}]}}`), nil
+	})
+	items, err := a.GetUpdate(context.Background(), 3)
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	require.Equal(t, High, items[0].Severity)
+	require.Equal(t, Critical, items[1].Severity)
+	for _, item := range items {
+		require.True(t, a.IsValuable(item))
+	}
+}
+
 func TestAVDRejectInvalidPages(t *testing.T) {
 	for _, tc := range []struct {
 		name, typ, body string

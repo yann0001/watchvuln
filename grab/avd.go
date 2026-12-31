@@ -158,7 +158,7 @@ func (a *AVDCrawler) convert(row avdItem) (*VulnInfo, error) {
 	switch strings.ToLower(strings.TrimSpace(row.Severity)) {
 	case "critical", "严重":
 		level = Critical
-	case "high", "高危":
+	case "high", "important", "高危":
 		level = High
 	case "medium", "moderate", "中危":
 		level = Medium
