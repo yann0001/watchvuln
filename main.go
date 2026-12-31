@@ -22,7 +22,7 @@ import (
 )
 
 var log = golog.Child("[main]")
-var Version = "v2.7.0-avd.2"
+var Version = "v2.7.0-avd.3"
 
 func main() {
 	golog.Default.SetLevel("info")
@@ -47,6 +47,8 @@ func main() {
 	app.Flags = []cli.Flag{
 		&cli.BoolFlag{Name: "healthcheck", Usage: "read local scheduler health as JSON without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-avd", Usage: "check one AVD page without opening a database or sending notifications"},
+		&cli.BoolFlag{Name: "check-seebug", Usage: "check the Seebug RSS feed without opening a database or sending notifications"},
+		&cli.BoolFlag{Name: "check-venustech", Usage: "check the first Venustech page without opening a database or sending notifications"},
 		&cli.StringFlag{
 			Name:    "config",
 			Aliases: []string{"c"},
@@ -288,12 +290,38 @@ func Action(c *cli.Context) error {
 	ctx, cancel := signalCtx()
 	defer cancel()
 
-	if c.Bool("check-avd") {
-		items, err := grab.NewAVDCrawler().GetUpdate(ctx, 1)
-		if err != nil {
-			return errors.Wrap(err, "AVD check failed")
+	checked := false
+	for _, probe := range []struct {
+		flag, name string
+		newSource  func() grab.Grabber
+	}{
+		{"check-avd", "AVD", grab.NewAVDCrawler},
+		{"check-seebug", "Seebug", grab.NewSeebugCrawler},
+		{"check-venustech", "Venustech", grab.NewVenustechCrawler},
+	} {
+		if !c.Bool(probe.flag) {
+			continue
 		}
-		fmt.Printf("AVD check passed: %d records\n", len(items))
+		checked = true
+		items, err := probe.newSource().GetUpdate(ctx, 1)
+		if err != nil {
+			return errors.Wrap(err, probe.name+" check failed")
+		}
+		if len(items) == 0 {
+			return fmt.Errorf("%s check returned no records", probe.name)
+		}
+		fmt.Printf("%s check passed: %d records\n", probe.name, len(items))
+		if probe.flag == "check-venustech" {
+			rated := 0
+			for _, item := range items {
+				if item.Severity != "" {
+					rated++
+				}
+			}
+			fmt.Printf("Venustech records with explicit severity: %d/%d\n", rated, len(items))
+		}
+	}
+	if checked {
 		return nil
 	}
 

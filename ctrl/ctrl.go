@@ -45,13 +45,14 @@ type WatchVulnApp struct {
 	textPusher push.TextPusher
 	rawPusher  push.RawPusher
 
-	health       *health.Monitor
-	log          *golog.Logger
-	db           *ent.Client
-	githubClient *github.Client
-	grabbers     []grab.Grabber
-	pendingInit  map[int]bool // Indices still waiting for a successful baseline.
-	prs          []*github.PullRequest
+	health          *health.Monitor
+	log             *golog.Logger
+	db              *ent.Client
+	githubClient    *github.Client
+	grabbers        []grab.Grabber
+	pendingInit     map[int]bool    // Indices still waiting for a successful baseline.
+	unratedBaseline map[string]bool // Historical notices awaiting their first known rating.
+	prs             []*github.PullRequest
 }
 
 func NewApp(config *WatchVulnAppConfig) (*WatchVulnApp, error) {
@@ -400,6 +401,7 @@ func (w *WatchVulnApp) Close() {
 
 func (w *WatchVulnApp) initData(ctx context.Context) ([]grab.Grabber, []grab.Grabber) {
 	w.pendingInit = make(map[int]bool, len(w.grabbers))
+	w.unratedBaseline = make(map[string]bool)
 	for i := range w.grabbers {
 		w.pendingInit[i] = true
 	}
@@ -450,6 +452,17 @@ func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, err
 				isNew, r.err = w.createOrUpdate(ctx, source, data)
 				if r.err != nil {
 					break
+				}
+				// A temporarily missing rating image must not cause a historical
+				// notice to be sent when its rating first becomes readable.
+				if source.Name == "venustech" {
+					if initializing && data.Severity == "" {
+						w.unratedBaseline[data.UniqueKey] = true
+					}
+					if w.unratedBaseline[data.UniqueKey] && data.Severity != "" {
+						delete(w.unratedBaseline, data.UniqueKey)
+						isNew = false
+					}
 				}
 				if isNew && !initializing {
 					w.log.Infof("found new vuln: %s", data)
@@ -510,9 +523,13 @@ func (w *WatchVulnApp) createOrUpdate(ctx context.Context, source *grab.Provider
 		return true, nil
 	}
 
-	// The AVD list does not include all fields saved by the old detail parser.
-	// Keep those values for both deduplication and future notification updates.
-	if source.Name == "aliyun-avd" {
+	// A list, an RSS entry or a redesigned advisory may omit previously
+	// available fields. Restore them before looking for notification changes.
+	switch source.Name {
+	case "aliyun-avd", "seebug", "venustech":
+		if data.Severity == "" {
+			data.Severity = grab.SeverityLevel(vuln.Severity)
+		}
 		if data.Description == "" {
 			data.Description = vuln.Description
 		}
@@ -522,7 +539,8 @@ func (w *WatchVulnApp) createOrUpdate(ctx context.Context, source *grab.Provider
 		if data.CVE == "" {
 			data.CVE = vuln.Cve
 		}
-		if data.Disclosure == "" {
+		// RSS exposes an update date. Never move a known disclosure date.
+		if data.Disclosure == "" || (source.Name == "seebug" && vuln.Disclosure != "") {
 			data.Disclosure = vuln.Disclosure
 		}
 		if len(data.References) == 0 {

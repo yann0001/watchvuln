@@ -1,13 +1,11 @@
 module github.com/zema1/watchvuln
 
-go 1.26.12
+go 1.27.5
 
 require (
 	entgo.io/ent v0.14.6
 	github.com/CatchZeng/dingtalk v1.5.0
 	github.com/PuerkitoBio/goquery v1.14.0
-	github.com/dop251/goja v0.0.0-20231027120936-b396bb4c349d
-	github.com/dop251/goja_nodejs v0.0.0-20231122114759-e84d9a924c5c
 	github.com/go-resty/resty/v2 v2.17.2
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/go-telegram-bot-api/telegram-bot-api v4.6.4+incompatible
@@ -15,7 +13,7 @@ require (
 	github.com/hashicorp/go-multierror v1.1.1
 	github.com/imroc/req/v3 v3.61.0
 	github.com/jackc/pgx/v5 v5.14.1
-	github.com/kataras/golog v0.1.15
+	github.com/kataras/golog v0.2.1
 	github.com/larksuite/oapi-sdk-go/v2 v2.0.11
 	github.com/pkg/errors v0.9.1
 	github.com/stretchr/testify v1.12.1
@@ -37,13 +35,10 @@ require (
 	github.com/bmatcuk/doublestar v1.3.4 // indirect
 	github.com/cloudflare/circl v1.6.3 // indirect
 	github.com/cpuguy83/go-md2man/v2 v2.0.7 // indirect
-	github.com/dlclark/regexp2 v1.10.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/go-openapi/inflect v0.19.0 // indirect
-	github.com/go-sourcemap/sourcemap v2.1.3+incompatible // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/go-querystring v1.2.0 // indirect
-	github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/hashicorp/hcl/v2 v2.18.1 // indirect

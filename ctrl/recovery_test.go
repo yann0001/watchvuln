@@ -168,3 +168,74 @@ func TestSourceRecoveryWhenAllSourcesFailStartup(t *testing.T) {
 	require.Len(t, updates, 1)
 	require.Equal(t, "shared-update", updates[0].UniqueKey)
 }
+
+func TestSourceRecoveryPartialAdvisories(t *testing.T) {
+	ctx := context.Background()
+	for _, name := range []string{"seebug", "venustech"} {
+		t.Run(name, func(t *testing.T) {
+			source := &scriptedSource{name: name}
+			app := newPollingApp(t, source)
+			legacy, err := app.db.VulnInformation.Create().
+				SetKey("existing").SetSeverity(string(grab.Medium)).
+				SetCve("CVE-2020-10001").SetDisclosure("2020-01-01").
+				SetDescription("saved").SetSolutions("patch").
+				SetReferences([]string{"https://example.invalid/notice"}).
+				SetTags([]string{"detail"}).SetPushed(true).Save(ctx)
+			require.NoError(t, err)
+			update := &grab.VulnInfo{UniqueKey: legacy.Key, Title: "Updated title"}
+			if name == "seebug" {
+				update.Disclosure = "2026-01-01" // RSS update date
+			}
+			changed, err := app.createOrUpdate(ctx, source.ProviderInfo(), update)
+			require.NoError(t, err)
+			require.False(t, changed)
+			require.Empty(t, update.Reason)
+			saved, err := app.db.VulnInformation.Query().Only(ctx)
+			require.NoError(t, err)
+			require.Equal(t, legacy.ID, saved.ID)
+			require.True(t, saved.Pushed)
+			require.Equal(t, legacy.Severity, saved.Severity)
+			require.Equal(t, legacy.Cve, saved.Cve)
+			require.Equal(t, legacy.Disclosure, saved.Disclosure)
+			require.Equal(t, legacy.Description, saved.Description)
+			require.Equal(t, legacy.Solutions, saved.Solutions)
+			require.Equal(t, legacy.Tags, saved.Tags)
+			require.Equal(t, legacy.References, saved.References)
+			update.Severity = grab.High
+			changed, err = app.createOrUpdate(ctx, source.ProviderInfo(), update)
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.Len(t, update.Reason, 1)
+		})
+	}
+}
+
+type pendingRatingSource struct {
+	scriptedSource
+	items []*grab.VulnInfo
+}
+
+func (s *pendingRatingSource) GetUpdate(context.Context, int) ([]*grab.VulnInfo, error) {
+	return s.items, nil
+}
+
+func TestSourceRecoveryHistoricalRatingIsNotAnAlert(t *testing.T) {
+	ctx := context.Background()
+	s := &pendingRatingSource{scriptedSource: scriptedSource{name: "venustech"}}
+	app := newPollingApp(t, s)
+	s.items = []*grab.VulnInfo{{UniqueKey: "old", Title: "initial notice"}}
+	_, fail := app.initData(ctx)
+	require.Empty(t, fail)
+	s.items = []*grab.VulnInfo{{UniqueKey: "old", Severity: grab.High}, {UniqueKey: "fresh"}}
+	updates, err := app.collectUpdate(ctx)
+	require.NoError(t, err)
+	require.Len(t, updates, 1)
+	require.Equal(t, "fresh", updates[0].UniqueKey)
+	require.Empty(t, app.unratedBaseline)
+	s.items = []*grab.VulnInfo{{UniqueKey: "old", Severity: grab.High}, {UniqueKey: "fresh", Severity: grab.High}}
+	updates, err = app.collectUpdate(ctx)
+	require.NoError(t, err)
+	require.Len(t, updates, 1)
+	require.Equal(t, "fresh", updates[0].UniqueKey)
+	require.Equal(t, grab.High, updates[0].Severity)
+}

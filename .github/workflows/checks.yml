@@ -23,4 +23,4 @@ jobs:
           go-version: ${{ steps.builder.outputs.version }}
       - run: go mod verify
       - run: go vet ./...
-      - run: go test -race ./grab ./ctrl ./push ./internal/health -run '^(TestAVD|TestSourceRecovery|TestSQLite|TestHealth|TestLarkCard)'
+      - run: go test -race ./grab ./ctrl ./push ./internal/health -run '^(TestAVD|TestSeebugOffline|TestVenustechOffline|TestSourceRecovery|TestSQLite|TestHealth|TestLarkCard)'
