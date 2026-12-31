@@ -14,9 +14,6 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "go"
         update-types: ["version-update:semver-minor"]
-      # golog 0.2 requires Go 1.27. Keep taking 0.1 patches on Go 1.26.
-      - dependency-name: "github.com/kataras/golog"
-        update-types: ["version-update:semver-minor"]
   - package-ecosystem: docker
     directory: "/"
     schedule:

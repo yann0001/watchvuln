@@ -2,6 +2,12 @@
 
 本分支适配 AVD 新版高危列表。使用 `./main --check-avd` 检查一页数据，命令不打开数据库，也不发送通知。正常返回记录数，收到验证页、空页或异常结构时返回非零状态。网站使用的 JSON 接口可能变更，使用前请确认访问许可。列表未提供的详情字段沿用本地已有值，新记录可通过原文链接查看详情。
 
+**Seebug**　`./main --check-seebug` 读取[官方 RSS](https://www.seebug.org/rss/new)，保留原有 `SSV-` 编号。该订阅提供最新一批公告，实测仅 3 条，两次轮询间若更新超过订阅窗口可能漏采。已有记录保留原披露日期和标签，新记录仅有 RSS 更新时间时使用其日历日期。
+
+**启明星辰**　`./main --check-venustech` 检查首页并报告可识别等级的条数。保留旧表格解析，支持新版通告正文。若缺少文字等级，程序在本地核对同站 PNG 表格的“漏洞等级”表头和“高危”或“严重”字样。模板变化、图片缺失或匹配失败时保留已有等级，新记录等级未知时不按高危推送。初始化时缺少等级的旧记录，首次补全等级时只入库。
+
+两项自检均不访问数据库或发送通知。本分支使用 Go `1.27.5` 构建，验证期间可设置 `GOTOOLCHAIN=local` 确保使用本机指定版本。
+
 来源初始化失败后，程序在后续采集周期重试。首次成功时只建立基线，之后按原规则推送增量。此分支的变更需从源码构建，文中上游预构建镜像不包含这些改动。
 
 **飞书通知**　沿用原有机器人配置，漏洞通知自动使用彩色卡片。标题和编号各显示一次，摘要优先摘录影响，最多展示四个标签。修复建议和资料按钮只在有对应内容时显示，完整信息可通过“查看原文”打开。
@@ -27,7 +33,7 @@
 | OSCS开源安全情报预警               | https://www.oscs1024.com/cm                                                                     | 等级为高危或严重**并且**包含 `预警` 标签                         |
 | 奇安信威胁情报中心                  | https://ti.qianxin.com/                                                                         | 等级为高危严重**并且**包含 `奇安信CERT验证` `POC公开` `技术细节公布`标签之一 |
 | 微步在线研究响应中心(公众号)            | https://x.threatbook.com/v5/vulIntelligence                                                     | 等级为高危或严重                                         |
-| 知道创宇Seebug漏洞库              | https://www.seebug.org/                                                                         | 等级为高危或严重                                         |
+| 知道创宇Seebug漏洞库              | https://www.seebug.org/rss/new                                                                         | 等级为高危或严重                                         |
 | 启明星辰漏洞通告                   | https://www.venustech.com.cn/new_type/aqtg/                                                     | 等级为高危或严重                                         |
 | CISA KEV                   | https://www.cisa.gov/known-exploited-vulnerabilities-catalog                                    | 全部推送                                             |
 | Struts2 Security Bulletins | [Struts2 Security Bulletins](https://cwiki.apache.org/confluence/display/WW/Security+Bulletins) | 等级为高危或严重                                         |
