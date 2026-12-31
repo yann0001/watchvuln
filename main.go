@@ -22,7 +22,7 @@ import (
 )
 
 var log = golog.Child("[main]")
-var Version = "v2.7.0-avd.3"
+var Version = "v2.7.0-avd.4"
 
 func main() {
 	golog.Default.SetLevel("info")
@@ -47,6 +47,7 @@ func main() {
 	app.Flags = []cli.Flag{
 		&cli.BoolFlag{Name: "healthcheck", Usage: "read local scheduler health as JSON without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-kev", Usage: "validate the complete KEV catalog without opening a database or sending notifications"},
+		&cli.BoolFlag{Name: "check-chaitin", Usage: "check Chaitin severity counts without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-oscs", Usage: "check OSCS publication freshness without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-avd", Usage: "check one AVD page without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-seebug", Usage: "check the Seebug RSS feed without opening a database or sending notifications"},
@@ -193,7 +194,7 @@ func main() {
 			Name:     "sources",
 			Aliases:  []string{"s"},
 			Usage:    "set vuln sources",
-			Value:    "avd,nox,oscs,threatbook,seebug,struts2,kev,venustech",
+			Value:    ctrl.DefaultSources,
 			Category: "[Launch Options]",
 		},
 		&cli.StringFlag{
@@ -298,6 +299,7 @@ func Action(c *cli.Context) error {
 		newSource  func() grab.Grabber
 	}{
 		{"check-kev", "KEV", grab.NewKEVCrawler},
+		{"check-chaitin", "Chaitin", grab.NewChaitinCrawler},
 		{"check-oscs", "OSCS", grab.NewOSCSCrawler},
 		{"check-avd", "AVD", grab.NewAVDCrawler},
 		{"check-seebug", "Seebug", grab.NewSeebugCrawler},
@@ -315,6 +317,23 @@ func Action(c *cli.Context) error {
 			return fmt.Errorf("%s check returned no records", probe.name)
 		}
 		fmt.Printf("%s check passed: %d records\n", probe.name, len(items))
+		if probe.flag == "check-chaitin" {
+			var zhTitle, zhSummary, other int
+			for _, v := range items {
+				if !v.Creator.IsValuable(v) {
+					continue
+				}
+				switch {
+				case grab.ContainsChinese(v.Title):
+					zhTitle++
+				case grab.ContainsChinese(v.Description):
+					zhSummary++
+				default:
+					other++
+				}
+			}
+			fmt.Printf("Chaitin high_or_critical=%d zh_title=%d zh_summary_only=%d other=%d\n", zhTitle+zhSummary+other, zhTitle, zhSummary, other)
+		}
 		if probe.flag == "check-oscs" {
 			stamp := "unknown"
 			if !latest.IsZero() {

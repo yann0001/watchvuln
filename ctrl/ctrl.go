@@ -51,6 +51,7 @@ type WatchVulnApp struct {
 	githubClient    *github.Client
 	grabbers        []grab.Grabber
 	pendingInit     map[int]bool    // Indices still waiting for a successful baseline.
+	chaitinSince    time.Time       // Ignore old records surfacing after the initial page walk.
 	unratedBaseline map[string]bool // Historical notices awaiting their first known rating.
 	prs             []*github.PullRequest
 }
@@ -429,10 +430,12 @@ func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, err
 		latest time.Time
 		err    error
 	}
+	started := time.Now()
 	results := make(chan result, len(w.grabbers))
 	for i, gb := range w.grabbers {
 		limit := UpdatePageLimit
-		if w.pendingInit[i] {
+		if w.pendingInit[i] || gb.ProviderInfo().Name == "chaitin" {
+			// Chaitin returns overlapping 15-row pages for the same disclosure day.
 			limit = InitPageLimit
 		}
 		go func(index int, g grab.Grabber) {
@@ -465,10 +468,15 @@ func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, err
 				if r.err != nil {
 					break
 				}
-				// A temporarily missing rating image must not cause a historical
-				// notice to be sent when its rating first becomes readable.
-				if source.Name == "venustech" {
-					if initializing && data.Severity == "" {
+				// Historical notices with missing ratings need a silent first rating.
+				historical := initializing
+				if source.Name == "chaitin" && isNew && w.historicalChaitin(data) {
+					// Ordering within a disclosure day can change even when nothing was published.
+					historical = true
+					isNew = false
+				}
+				if source.Name == "venustech" || source.Name == "chaitin" {
+					if historical && data.Severity == "" {
 						w.unratedBaseline[data.UniqueKey] = true
 					}
 					if w.unratedBaseline[data.UniqueKey] && data.Severity != "" {
@@ -499,6 +507,9 @@ func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, err
 		}
 		if initializing {
 			// A recovered source must seed its history before it can send alerts.
+			if source.Name == "chaitin" {
+				w.chaitinSince = started
+			}
 			delete(w.pendingInit, r.index)
 			w.log.Infof("initialized %d vulns from %s", len(r.items), source.Name)
 		} else {
@@ -506,6 +517,17 @@ func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, err
 		}
 	}
 	return newVulns, failures.ErrorOrNil()
+}
+
+func (w *WatchVulnApp) historicalChaitin(v *grab.VulnInfo) bool {
+	if w.chaitinSince.IsZero() || len(v.Reason) == 0 || v.Reason[0] != grab.ReasonNewCreated {
+		return false
+	}
+	if !v.SourceCreatedAt.IsZero() {
+		return v.SourceCreatedAt.Before(w.chaitinSince)
+	}
+	// Without a timestamp, suppress only unambiguously older calendar days.
+	return v.Disclosure != "" && v.Disclosure < w.chaitinSince.In(time.FixedZone("UTC+8", 8*3600)).Format(time.DateOnly)
 }
 
 func (w *WatchVulnApp) createOrUpdate(ctx context.Context, source *grab.Provider, data *grab.VulnInfo) (bool, error) {
@@ -541,7 +563,7 @@ func (w *WatchVulnApp) createOrUpdate(ctx context.Context, source *grab.Provider
 	// A list, an RSS entry or a redesigned advisory may omit previously
 	// available fields. Restore them before looking for notification changes.
 	switch source.Name {
-	case "aliyun-avd", "seebug", "venustech":
+	case "aliyun-avd", "seebug", "venustech", "chaitin":
 		if data.Severity == "" {
 			data.Severity = grab.SeverityLevel(vuln.Severity)
 		}

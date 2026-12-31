@@ -16,13 +16,15 @@
 
 **健康检查**　本分支的 Docker 镜像每分钟检查一次。运行 `docker exec watchvuln /app/main --healthcheck` 查看 JSON，包括调度阶段、最近心跳、各来源条数和推送成败。使用二进制时，先在服务和自检进程中设置相同的 `WATCHVULN_HEALTH_FILE`，指定服务可写的专用文件路径。自检只读取本地快照，不监听网络端口。
 
-- `healthy` 表示调度正常、各来源都有数据。条数在去重前统计，不代表新增通知数或每条详情都完整。
+- `healthy` 表示调度正常、各来源都有数据。条数按采集器返回结果统计，不代表新增通知数或每条详情都完整。
 - `degraded` 表示部分来源失败、结果为空、公告陈旧或日期未知，或最近的推送失败。此时退出码仍为 0，正常来源继续工作。
 - `unhealthy` 表示启动尚未完成、已停止、快照不可用、心跳超过 5 分钟未更新或所有来源均不可用。自检退出码为 1。
 
 OSCS 单独检查列表的公开时间。`last_success_at` 是最近成功采集时间，`latest_public_at` 是本轮列表最新有效的 `public_time`，`last_new_at` 是本进程完成初始化后最近发现新记录的时间。公告满 30 天时 `freshness` 变为 `stale`，缺少可信时间时为 `unknown`，恢复更新后自动变回 `fresh`。采集状态和新鲜度分别报告。可用 `--check-oscs` 只读检查首页。
 
 KEV 每轮校验完整目录，按 CVE 对账，成功提交事务后才处理新增通知。定时模式首次初始化或初始化失败后的首次恢复只建基线，不补发历史消息。修订旧记录不会重发。可用 `--check-kev` 只读核对目录条数。`--diff` 模式会把数据库缺少的记录视为新增，请先用定时模式建立完整基线。
+
+长亭默认启用。显式配置来源时请在列表中加入 `chaitin`。定时模式每轮取前三页，按 CT 编号合并重叠条目。初始化后因分页变动才出现的旧条目，若有早于初始化的创建时间，只入库。新增高危和严重公告沿用 CVE 去重。`--check-chaitin` 可只读查看首页的等级及语言分布。列表顺序不稳定，有限页数不能保证覆盖所有公告。
 
 计数器随进程重启清零。推送次数为零时，还没有可用于判断通知送达情况的样本。
 
@@ -35,7 +37,7 @@ KEV 每轮校验完整目录，按 CVE 对账，成功提交事务后才处理�
 | 名称                         | 地址                                                                                              | 推送策略                                             |
 |----------------------------|-------------------------------------------------------------------------------------------------|--------------------------------------------------|
 | 阿里云漏洞库                     | https://avd.aliyun.com/vulns/high-risk                                                           | 等级为高危或严重                                         |
-| 长亭漏洞库                      | https://stack.chaitin.com/vuldb/index                                                           | 等级为高危或严重**并且**标题含中文                              |
+| 长亭漏洞库                      | https://stack.chaitin.com/vuldb/index                                                           | 等级为高危或严重，不限标题或摘要语言                              |
 | OSCS开源安全情报预警               | https://www.oscs1024.com/cm                                                                     | 等级为高危或严重**并且**包含 `预警` 标签                         |
 | 奇安信威胁情报中心                  | https://ti.qianxin.com/                                                                         | 等级为高危严重**并且**包含 `奇安信CERT验证` `POC公开` `技术细节公布`标签之一 |
 | 微步在线研究响应中心(公众号)            | https://x.threatbook.com/v5/vulIntelligence                                                     | 等级为高危或严重                                         |
@@ -97,7 +99,7 @@ Docker 方式推荐使用环境变量来配置服务参数
 | `TELEGRAM_CHAT_IDS`     | Telegram Bot 需要发送给的 chat 列表，使用 `,` 分割                                             |                                                   |
 | `SLACK_WEBHOOK_URL`     | slack webhook 完整 url                                                              |                                                   |
 | `SLACK_CHANNEL`         | 要推送到的 slack 频道                                                                    |                                                   |
-| `SOURCES`               | 启用哪些漏洞信息源，逗号分隔, 可选 `avd`, `ti`, `oscs`, `seebug`,`threatbook`,`struts2`,`chaitin` | `avd,ti,oscs,threatbook,seebug,struts2,venustech` |
+| `SOURCES`               | 启用的来源，以逗号分隔。`ti` 是 `nox` 的别名 | `avd,chaitin,nox,oscs,threatbook,seebug,struts2,kev,venustech` |
 | `INTERVAL`              | 检查周期，支持秒 `60s`, 分钟 `10m`, 小时 `1h`, 最低 `1m`                                        | `30m`                                             |
 | `ENABLE_CVE_FILTER`     | 启用 CVE 过滤，开启后多个数据源的统一 CVE 将只推送一次                                                  | `true`                                            |
 | `NO_FILTER`             | 禁用上述推送过滤策略，所有新发现的漏洞都会被推送                                                          | `false`                                           |
@@ -314,7 +316,7 @@ GLOBAL OPTIONS:
    --no-sleep, --ns             don't sleep in night, run every interval (default: false)
    --no-start-message, --nm     disable the hello message when server starts (default: false)
    --proxy value, -x value      set request proxy, support socks5://xxx or http(s)://
-   --sources value, -s value    set vuln sources (default: "avd,nox,oscs,threatbook,seebug,struts2,kev,venustech")
+   --sources value, -s value    set vuln sources (default: "avd,chaitin,nox,oscs,threatbook,seebug,struts2,kev,venustech")
 
    [Other Options]
 

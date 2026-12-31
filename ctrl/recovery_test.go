@@ -171,7 +171,7 @@ func TestSourceRecoveryWhenAllSourcesFailStartup(t *testing.T) {
 
 func TestSourceRecoveryPartialAdvisories(t *testing.T) {
 	ctx := context.Background()
-	for _, name := range []string{"seebug", "venustech"} {
+	for _, name := range []string{"seebug", "venustech", "chaitin"} {
 		t.Run(name, func(t *testing.T) {
 			source := &scriptedSource{name: name}
 			app := newPollingApp(t, source)

@@ -36,7 +36,8 @@ type VulnInfo struct {
 	From         string        `json:"from"`
 	Reason       []string      `json:"reason"`
 
-	Creator Grabber `json:"-"`
+	Creator         Grabber   `json:"-"`
+	SourceCreatedAt time.Time `json:"-"` // Optional upstream creation time for overlapping pages.
 }
 
 func (v *VulnInfo) String() string {
