@@ -2,9 +2,10 @@ package grab
 
 import (
 	"context"
-	"github.com/stretchr/testify/require"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestChaitin(t *testing.T) {
@@ -13,18 +14,24 @@ func TestChaitin(t *testing.T) {
 	defer cancel()
 	grab := NewChaitinCrawler()
 	vulns, err := grab.GetUpdate(ctx, 3)
-	assert.Nil(err)
+	assert.NoError(err)
 
-	count := 0
+	seen := make(map[string]bool)
+	valuable := 0
 	for _, v := range vulns {
-		t.Logf("get vuln info %s", v)
-		count++
+		assert.False(seen[v.UniqueKey])
+		seen[v.UniqueKey] = true
+		if grab.IsValuable(v) {
+			valuable++
+		}
 		assert.NotEmpty(v.UniqueKey)
 		assert.NotEmpty(v.Title)
 		assert.NotEmpty(v.Disclosure)
 		assert.NotEmpty(v.From)
 	}
-	assert.Equal(count, 45)
+	assert.NotEmpty(vulns)
+	assert.LessOrEqual(len(vulns), 3*chaitinPageSize)
+	t.Logf("unique=%d high_or_critical=%d", len(vulns), valuable)
 }
 
 func TestChineseCharacter(t *testing.T) {

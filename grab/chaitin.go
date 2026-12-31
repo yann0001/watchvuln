@@ -3,13 +3,22 @@ package grab
 import (
 	"context"
 	"fmt"
-	"github.com/zema1/watchvuln/util"
+	"net/http"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/imroc/req/v3"
 	"github.com/kataras/golog"
+	"github.com/zema1/watchvuln/util"
+)
+
+const chaitinPageSize = 15
+
+var (
+	chaitinKey      = regexp.MustCompile(`^CT-[0-9]+$`)
+	chaitinDetailID = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 )
 
 type ChaitinCrawler struct {
@@ -39,22 +48,42 @@ func (t *ChaitinCrawler) ProviderInfo() *Provider {
 
 func (t *ChaitinCrawler) GetUpdate(ctx context.Context, pageLimit int) ([]*VulnInfo, error) {
 	var results []*VulnInfo
-	// CT- 为长亭漏洞库的标识
-	urlTpl := "https://stack.chaitin.com/api/v2/vuln/list/?limit=15&offset=%d&search=CT-"
+	seen := make(map[string]bool)
+	// Keep pagination on the HTTPS endpoint. The upstream next link can be HTTP.
+	const urlTpl = "https://stack.chaitin.com/api/v2/vuln/list/?limit=%d&offset=%d&search=CT-"
 	for i := 0; i < pageLimit; i++ {
-		t.log.Debugf("get vuln from chatin page %d", i+1)
-		u := fmt.Sprintf(urlTpl, i*15)
-		var body ChaitinResp
-		_, err := t.client.R().
-			SetSuccessResult(&body).
-			SetContext(ctx).
-			Get(u)
+		offset := i * chaitinPageSize
+		resp, err := t.client.R().SetContext(ctx).Get(fmt.Sprintf(urlTpl, chaitinPageSize, offset))
 		if err != nil {
 			return nil, err
 		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("chaitin HTTP %d", resp.StatusCode)
+		}
+		body := ChaitinResp{Code: -1}
+		if resp.UnmarshalJson(&body) != nil || body.Code != 0 {
+			return nil, fmt.Errorf("chaitin invalid API response on page %d", i+1)
+		}
+		n := len(body.Data.List)
+		if n == 0 || n != min(chaitinPageSize, body.Data.Count-offset) {
+			return nil, fmt.Errorf("chaitin empty or inconsistent page %d", i+1)
+		}
+		start := len(results)
 		for _, d := range body.Data.List {
-			severity := Low
-			switch d.Severity {
+			key := strings.TrimSpace(d.CtId)
+			title := strings.TrimSpace(d.Title)
+			if title == "" {
+				title = strings.TrimSpace(d.TitleEN)
+			}
+			if !chaitinKey.MatchString(key) || !chaitinDetailID.MatchString(d.Id) || title == "" {
+				return nil, fmt.Errorf("chaitin invalid identifier or title on page %d", i+1)
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			var severity SeverityLevel
+			switch strings.ToLower(strings.TrimSpace(d.Severity)) {
 			case "low":
 				severity = Low
 			case "medium":
@@ -65,27 +94,50 @@ func (t *ChaitinCrawler) GetUpdate(ctx context.Context, pageLimit int) ([]*VulnI
 				severity = Critical
 			}
 
-			disclosureDate := d.CreatedAt.Format("2006-01-02")
+			var disclosureDate string
+			if d.DisclosureDate != nil {
+				if date, err := time.Parse(time.DateOnly, strings.TrimSpace(*d.DisclosureDate)); err == nil {
+					disclosureDate = date.Format(time.DateOnly)
+				}
+			}
+			if disclosureDate == "" && !d.CreatedAt.IsZero() {
+				disclosureDate = d.CreatedAt.Format(time.DateOnly)
+			}
+			if disclosureDate == "" {
+				return nil, fmt.Errorf("chaitin missing disclosure and creation dates on page %d", i+1)
+			}
 			var refs []string
 			if d.References != nil {
 				refs = strings.Split(*d.References, "\n")
 			}
-			var cveId string
+			var cveID string
 			if d.CveId != nil {
-				cveId = *d.CveId
+				cveID = strings.ToUpper(strings.TrimSpace(*d.CveId))
+				if !cveIDRegexp.MatchString(cveID) {
+					cveID = ""
+				}
 			}
 			info := &VulnInfo{
-				UniqueKey:   d.CtId,
-				Title:       d.Title,
-				Description: d.Summary,
-				Severity:    severity,
-				CVE:         cveId,
-				Disclosure:  disclosureDate,
-				References:  refs,
-				From:        "https://stack.chaitin.com/vuldb/detail/" + d.Id,
-				Creator:     t,
+				UniqueKey:       key,
+				SourceCreatedAt: d.CreatedAt,
+				Title:           title,
+				Description:     d.Summary,
+				Severity:        severity,
+				CVE:             cveID,
+				Disclosure:      disclosureDate,
+				References:      refs,
+				From:            "https://stack.chaitin.com/vuldb/detail/" + d.Id,
+				Creator:         t,
 			}
 			results = append(results, info)
+		}
+		// Advisories sharing a disclosure date can overlap across offsets.
+		// Keep the bounded page walk, even if all keys on one page were seen.
+		if len(results) == start {
+			t.log.Warnf("page %d has no distinct CT keys", i+1)
+		}
+		if offset+n == body.Data.Count {
+			break
 		}
 	}
 
@@ -94,14 +146,7 @@ func (t *ChaitinCrawler) GetUpdate(ctx context.Context, pageLimit int) ([]*VulnI
 }
 
 func (t *ChaitinCrawler) IsValuable(info *VulnInfo) bool {
-	if info.Severity != High && info.Severity != Critical {
-		return false
-	}
-
-	if !ContainsChinese(info.Title) {
-		return false
-	}
-	return true
+	return info.Severity == High || info.Severity == Critical
 }
 
 type ChaitinResp struct {
@@ -113,6 +158,7 @@ type ChaitinResp struct {
 		List     []struct {
 			Id             string    `json:"id"`
 			Title          string    `json:"title"`
+			TitleEN        string    `json:"title_en"`
 			Summary        string    `json:"summary"`
 			Severity       string    `json:"severity"`
 			CtId           string    `json:"ct_id"`

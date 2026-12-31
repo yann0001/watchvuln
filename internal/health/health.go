@@ -16,6 +16,7 @@ const (
 	fileEnv           = "WATCHVULN_HEALTH_FILE"
 	HeartbeatInterval = time.Minute
 	staleAfter        = 5 * HeartbeatInterval
+	oscsStaleDays     = 30
 
 	Starting   = "starting"
 	Waiting    = "waiting"
@@ -54,8 +55,12 @@ func (a *attempts) record(ok bool) {
 
 type source struct {
 	attempts
-	Status string `json:"status"`
-	Items  int    `json:"items"`
+	Status         string     `json:"status"`
+	Items          int        `json:"items"`
+	LastNew        *time.Time `json:"last_new_at,omitempty"`
+	LatestPublic   *time.Time `json:"latest_public_at,omitempty"`
+	StaleAfterDays int        `json:"stale_after_days,omitempty"`
+	Freshness      string     `json:"freshness,omitempty"`
 }
 
 type snapshot struct {
@@ -79,7 +84,14 @@ func (s *snapshot) status(now time.Time) string {
 		return "unhealthy"
 	}
 	available := 0
-	for _, src := range s.Sources {
+	degraded := false
+	for name, src := range s.Sources {
+		if name == "oscs" {
+			src.StaleAfterDays = oscsStaleDays
+			src.Freshness = OSCSFreshness(src.LatestPublic, now)
+			degraded = src.Freshness != "fresh"
+			s.Sources[name] = src
+		}
 		if src.Status == "ok" && src.Items > 0 && src.LastSuccess != nil && src.ConsecutiveFailures == 0 {
 			available++
 		}
@@ -87,10 +99,22 @@ func (s *snapshot) status(now time.Time) string {
 	if available == 0 {
 		return "unhealthy"
 	}
-	if available < len(s.Sources) || s.Push.ConsecutiveFailures > 0 {
+	if degraded || available < len(s.Sources) || s.Push.ConsecutiveFailures > 0 {
 		return "degraded"
 	}
 	return "healthy"
+}
+
+// OSCSFreshness applies only to OSCS. A quiet, low-volume source such as
+// Struts2 should not be judged using another source's publishing cadence.
+func OSCSFreshness(latest *time.Time, now time.Time) string {
+	if latest == nil || latest.IsZero() || latest.After(now.Add(5*time.Minute)) {
+		return "unknown"
+	}
+	if now.Sub(*latest) >= oscsStaleDays*24*time.Hour {
+		return "stale"
+	}
+	return "fresh"
 }
 
 // Monitor is optional. A nil monitor deliberately performs no I/O.
@@ -125,6 +149,11 @@ func New(version string) (*Monitor, error) {
 // Source counts rows before deduplication, not new notifications. An empty list
 // is recorded separately from a request error and cannot prove availability.
 func (m *Monitor) Source(name string, items int, ok bool) error {
+	return m.RecordSource(name, items, ok, time.Time{}, false)
+}
+
+// RecordSource records only committed additions after the initial baseline.
+func (m *Monitor) RecordSource(name string, items int, ok bool, latest time.Time, created bool) error {
 	if m == nil || !id.MatchString(name) {
 		return nil
 	}
@@ -141,6 +170,13 @@ func (m *Monitor) Source(name string, items int, ok bool) error {
 	default:
 		src.Status = "ok"
 		src.record(true)
+		if created {
+			src.LastNew = src.LastSuccess
+		}
+		src.LatestPublic = nil
+		if !latest.IsZero() {
+			src.LatestPublic = &latest
+		}
 	}
 	m.state.Sources[name] = src
 	// A long running collection can still make progress. Only refresh on

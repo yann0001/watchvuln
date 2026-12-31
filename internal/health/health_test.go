@@ -143,3 +143,43 @@ func TestHealthProgressAndEmptyResult(t *testing.T) {
 	require.Equal(t, 1, state.Sources["late"].ConsecutiveFailures)
 	require.Equal(t, 2, state.Sources["late"].Failures)
 }
+
+func TestHealthOSCSFreshnessIsIndependent(t *testing.T) {
+	m := newTestMonitor(t)
+	now := time.Now().UTC()
+	old := now.Add(-30 * 24 * time.Hour)
+	require.Equal(t, "stale", OSCSFreshness(&old, now))
+	require.Equal(t, "fresh", OSCSFreshness(&old, now.Add(-time.Second)))
+	future := now.Add(time.Hour)
+	require.Equal(t, "unknown", OSCSFreshness(&future, now))
+	require.NoError(t, m.RecordSource("oscs", 10, true, old, false))
+	require.NoError(t, m.Publish(Waiting))
+	src := checkStatus(t, "degraded").Sources["oscs"]
+	require.Equal(t, "ok", src.Status)
+	require.Equal(t, "stale", src.Freshness)
+	require.Equal(t, 30, src.StaleAfterDays)
+	require.True(t, src.LatestPublic.Equal(old))
+	require.NotNil(t, src.LastSuccess)
+	require.Nil(t, src.LastNew)
+	require.Zero(t, src.Failures)
+	require.NoError(t, m.Source("Struts2", 1, true))
+	require.NoError(t, m.RecordSource("oscs", 10, true, now, true))
+	require.NoError(t, m.Publish(Waiting))
+	state := checkStatus(t, "healthy")
+	require.Empty(t, state.Sources["Struts2"].Freshness)
+	fresh := state.Sources["oscs"]
+	require.Equal(t, "fresh", fresh.Freshness)
+	require.NotNil(t, fresh.LastNew)
+	require.NoError(t, m.Source("oscs", 0, false))
+	require.NoError(t, m.Publish(Waiting))
+	failed := checkStatus(t, "degraded").Sources["oscs"]
+	require.Equal(t, "failed", failed.Status)
+	require.Equal(t, fresh.LastNew, failed.LastNew)
+	require.True(t, failed.LatestPublic.Equal(now))
+	require.NoError(t, m.RecordSource("oscs", 10, true, time.Time{}, false))
+	require.NoError(t, m.Publish(Waiting))
+	unknown := checkStatus(t, "degraded").Sources["oscs"]
+	require.Equal(t, "unknown", unknown.Freshness)
+	require.Nil(t, unknown.LatestPublic)
+	require.Equal(t, fresh.LastNew, unknown.LastNew)
+}
