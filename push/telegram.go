@@ -74,7 +74,7 @@ func (t *Telegram) PushText(content string) error {
 		msg.ChatID = chatID
 		_, err := t.client.Send(msg)
 		if err != nil {
-			return fmt.Errorf("failed to send message to Telegram chat %q err %w", chatID, err)
+			return fmt.Errorf("failed to send message to Telegram chat %d err %w", chatID, err)
 		}
 	}
 	return nil
@@ -90,7 +90,7 @@ func (t *Telegram) PushMarkdown(title, content string) error {
 		msg.ChatID = chatID
 		_, err := t.client.Send(msg)
 		if err != nil {
-			return fmt.Errorf("failed to send message to Telegram chat %q err %w", chatID, err)
+			return fmt.Errorf("failed to send message to Telegram chat %d err %w", chatID, err)
 		}
 	}
 	return nil
