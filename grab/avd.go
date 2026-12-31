@@ -3,394 +3,194 @@ package grab
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"net/url"
+	"io"
+	"mime"
+	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/PuerkitoBio/goquery"
-	"github.com/dop251/goja"
-	"github.com/dop251/goja_nodejs/eventloop"
-	"github.com/imroc/req/v3"
 	"github.com/kataras/golog"
-	"github.com/pkg/errors"
-	"github.com/zema1/watchvuln/util"
-	"golang.org/x/net/html"
+)
+
+const (
+	avdSite     = "https://avd.aliyun.com"
+	avdPageSize = 20
+	avdMaxBody  = 2 << 20
 )
 
 var (
 	cveIDRegexp = regexp.MustCompile(`^CVE-\d+-\d+$`)
+	avdIDRegexp = regexp.MustCompile(`^AVD-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$`)
 )
 
-type contextType string
-
-var contextLoopDetect = contextType("loop_detect")
-
 type AVDCrawler struct {
-	client *req.Client
-	log    *golog.Logger
+	client *http.Client
 }
 
 func NewAVDCrawler() Grabber {
-	crawler := &AVDCrawler{
-		log: golog.Child("[aliyun-avd]"),
-	}
-	crawler.client = util.NewHttpClient().OnBeforeRequest(func(client *req.Client, req *req.Request) error {
-		ctx := req.Context()
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		if ctx.Value(contextLoopDetect) != nil {
-			return nil
-		}
-		ctx = context.WithValue(ctx, contextLoopDetect, struct{}{})
-		req.SetContext(ctx)
-
-		newUrl, err := crawler.wafBypass(ctx, client, req.RawURL)
-		if err != nil {
-			return errors.Wrap(err, "waf bypass failed")
-		}
-		crawler.log.Debugf("got new url %s", newUrl)
-		req.RawURL = newUrl
-		return nil
-	})
-	return crawler
-}
-func (a *AVDCrawler) ProviderInfo() *Provider {
-	return &Provider{
-		Name:        "aliyun-avd",
-		DisplayName: "阿里云漏洞库",
-		Link:        "https://avd.aliyun.com/high-risk/list",
-	}
-}
-func (a *AVDCrawler) GetUpdate(ctx context.Context, pageLimit int) ([]*VulnInfo, error) {
-	var results []*VulnInfo
-	for i := 1; i <= pageLimit; i++ {
-		select {
-		case <-ctx.Done():
-			return results, ctx.Err()
-		default:
-		}
-		pageResult, err := a.parsePage(ctx, i)
-		if err != nil {
-			return results, err
-		}
-		a.log.Debugf("got %d vulns from page %d", len(pageResult), i)
-		results = append(results, pageResult...)
-	}
-	return results, nil
+	return &AVDCrawler{client: &http.Client{
+		Timeout:       15 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
 }
 
-func (a *AVDCrawler) parsePage(ctx context.Context, page int) ([]*VulnInfo, error) {
-	u := fmt.Sprintf("https://avd.aliyun.com/high-risk/list?page=%d", page)
-	resp, err := a.client.R().SetContext(ctx).Get(u)
-	if err != nil {
-		return nil, err
-	}
-	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(resp.Bytes()))
-	if err != nil {
-		return nil, err
-	}
-	sel := doc.Find("tbody > tr")
-	count := sel.Length()
-	if count == 0 {
-		a.log.Errorf("invalid response is \n%s", resp.Dump())
-		return nil, fmt.Errorf("goquery find zero vulns")
-	}
-
-	hrefs := make([]string, 0, count)
-	for i := 0; i < count; i++ {
-		linkSel := sel.Eq(i).Find("td > a")
-		if linkSel.Length() != 1 {
-			return nil, fmt.Errorf("can't find a tag")
-		}
-
-		linkTag := linkSel.Get(0)
-		for _, attr := range linkTag.Attr {
-			if attr.Key == "href" {
-				hrefs = append(hrefs, attr.Val)
-				break
-			}
-		}
-	}
-
-	if len(hrefs) != count {
-		return nil, fmt.Errorf("can't get all href")
-	}
-
-	results := make([]*VulnInfo, 0, count)
-	for _, href := range hrefs {
-		select {
-		case <-ctx.Done():
-			return results, nil
-		default:
-		}
-		base, _ := url.Parse("https://avd.aliyun.com/")
-		uri, err := url.ParseRequestURI(href)
-		if err != nil {
-			a.log.Errorf("%s", err)
-			return results, nil
-		}
-		vulnLink := base.ResolveReference(uri).String()
-		avdInfo, err := a.parseSingle(ctx, vulnLink)
-		if err != nil {
-			a.log.Errorf("%s %s", err, vulnLink)
-			return results, nil
-		}
-		results = append(results, avdInfo)
-	}
-
-	return results, nil
+func (*AVDCrawler) ProviderInfo() *Provider {
+	return &Provider{Name: "aliyun-avd", DisplayName: "阿里云漏洞库", Link: avdSite + "/vulns/high-risk"}
 }
 
-func (a *AVDCrawler) IsValuable(info *VulnInfo) bool {
+func (*AVDCrawler) IsValuable(info *VulnInfo) bool {
 	return info.Severity == High || info.Severity == Critical
 }
 
-func (a *AVDCrawler) parseSingle(ctx context.Context, vulnLink string) (*VulnInfo, error) {
-	a.log.Debugf("parsing vuln %s", vulnLink)
-	resp, err := a.client.R().SetContext(ctx).Get(vulnLink)
-	if err != nil {
-		return nil, err
-	}
-
-	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(resp.Bytes()))
-	if err != nil {
-		return nil, err
-	}
-
-	title := ""
-	description := ""
-	fixSteps := ""
-	level := ""
-	cveID := ""
-	disclosure := ""
-	avd := ""
-	var refs []string
-	var tags []string
-
-	// parse avd id
-	u, _ := url.Parse(vulnLink)
-	avd = strings.TrimSpace(u.Query().Get("id"))
-
-	metaSel := doc.Find(`div[class="metric"]`)
-	for i := 0; i < metaSel.Length(); i++ {
-		metric := metaSel.Eq(i)
-		label := metric.Find(".metric-label").Text()
-		value := metric.Find(".metric-value").Text()
-		label = strings.TrimSpace(label)
-		value = strings.TrimSpace(value)
-
-		if strings.HasPrefix(label, "CVE") {
-			cveID = value
-		} else if strings.HasPrefix(label, "利用情况") {
-			if value != "暂无" {
-				value = strings.ReplaceAll(value, " ", "")
-				tags = append(tags, value)
-			}
-		} else if strings.HasSuffix(label, "披露时间") {
-			disclosure = value
-		}
-	}
-
-	// validate
-	if !cveIDRegexp.MatchString(cveID) {
-		cveID = ""
-		a.log.Debugf("cve id not found in %s", vulnLink)
-	}
-
-	_, err = time.Parse("2006-01-02", disclosure)
-	if err != nil {
-		disclosure = ""
-	}
-
-	if cveID == "" && disclosure == "" {
-		// 数据有问题，不可能两个都是空的
-		return nil, fmt.Errorf("invalid vuln data")
-	}
-
-	// parse title
-	header := doc.Find(`h5[class="header__title"]`)
-	level = header.Find(".badge").Text()
-	level = strings.TrimSpace(level)
-	title = header.Find(".header__title__text").Text()
-	title = strings.TrimSpace(title)
-
-	// parse main content
-	mainContent := doc.Find(`div[class="py-4 pl-4 pr-4 px-2 bg-white rounded shadow-sm"]`).Children()
-	for i := 0; i < mainContent.Length(); {
-		sentinel := mainContent.Eq(i).Text()
-		sentinel = strings.TrimSpace(sentinel)
-
-		if sentinel == "漏洞描述" && i+1 < mainContent.Length() {
-			description = mainContent.Eq(i + 1).Find("div").Eq(0).Text()
-			description = strings.TrimSpace(description)
-			i += 2
-		} else if sentinel == "解决建议" && i+1 < mainContent.Length() {
-			if mainContent.Eq(i+1).Length() != 1 {
-				i += 2
-				continue
-			}
-			// 解决一下换行问题
-			innerNode := mainContent.Eq(i + 1).Nodes[0].FirstChild
-			for ; innerNode != nil; innerNode = innerNode.NextSibling {
-				if innerNode.Type != html.TextNode {
-					continue
-				}
-				t := strings.TrimSpace(innerNode.Data)
-				if t != "" {
-					fixSteps += t + "\n"
-				}
-			}
-			fixSteps = strings.TrimSpace(fixSteps)
-			fixSteps = strings.ReplaceAll(fixSteps, "、", ". ")
-			i += 2
-		} else {
-			i += 1
-		}
-	}
-	refTags := mainContent.Find(`div.reference tbody > tr a`)
-	for i := 0; i < refTags.Length(); i++ {
-		refText, exist := refTags.Eq(i).Attr("href")
-		if !exist {
-			continue
-		}
-		refText = strings.TrimSpace(refText)
-		if strings.HasPrefix(refText, "http") {
-			refs = append(refs, refText)
-		}
-	}
-	severity := Low
-	switch level {
-	case "低危":
-		severity = Low
-	case "中危":
-		severity = Medium
-	case "高危":
-		severity = High
-	case "严重":
-		severity = Critical
-	}
-
-	data := &VulnInfo{
-		UniqueKey:   avd,
-		Title:       title,
-		Description: description,
-		Severity:    severity,
-		CVE:         cveID,
-		Disclosure:  disclosure,
-		References:  refs,
-		Solutions:   fixSteps,
-		From:        vulnLink,
-		Tags:        tags,
-		Creator:     a,
-	}
-	return data, nil
+type avdItem struct {
+	ID       string          `json:"avd_id"`
+	CVE      string          `json:"cve_id"`
+	Title    string          `json:"display_title"`
+	TitleCN  string          `json:"title_cn"`
+	TitleEN  string          `json:"title_en"`
+	Release  json.RawMessage `json:"release_time"`
+	Severity string          `json:"severity"`
 }
 
-// 如果阿里云的工作人员对此不满，请提 issue 或直接微信联系我把这个数据源删除
-// 本项目仅获取正常的公开数据，没有恶意抓取行为
-func (a *AVDCrawler) wafBypass(ctx context.Context, client *req.Client, targetUrl string) (string, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+type avdPage struct {
+	Page       int       `json:"page"`
+	Size       int       `json:"size"`
+	TotalPages int       `json:"total_pages"`
+	Items      []avdItem `json:"items"`
+}
 
-	getScriptContent := func() (*req.Response, string, error) {
-		resp, err := client.NewRequest().SetContext(ctx).Get(targetUrl)
+func (a *AVDCrawler) GetUpdate(ctx context.Context, limit int) ([]*VulnInfo, error) {
+	var results []*VulnInfo
+	seen := make(map[string]bool)
+	for page := 1; page <= limit; page++ {
+		data, err := a.fetchPage(ctx, page)
 		if err != nil {
-			return nil, "", err
+			// Never print a response body, a redirect URL or any request headers.
+			golog.Warnf("[aliyun-avd] page %d: %v", page, err)
+			return nil, err
 		}
-		// get scripts content
-		matches := scriptRegexp.FindStringSubmatch(resp.String())
-		if len(matches) != 2 {
-			return nil, "", fmt.Errorf("invalid response, %s", resp.String())
+		start := len(results)
+		for _, row := range data.Items {
+			item, err := a.convert(row)
+			if err != nil {
+				golog.Warnf("[aliyun-avd] page %d: %v", page, err)
+				return nil, err
+			}
+			if !seen[item.UniqueKey] {
+				seen[item.UniqueKey] = true
+				results = append(results, item)
+			}
 		}
-		return resp, matches[1], nil
-	}
-
-	urlParser := func() map[string]interface{} {
-		u, err := url.Parse(targetUrl)
-		if err != nil {
-			return nil
+		if len(results) == start {
+			return nil, errors.New("AVD repeated page")
 		}
-		protocol := u.Scheme + ":"
-		search := "?" + u.RawQuery
-		return map[string]interface{}{
-			"protocol": protocol,
-			"host":     u.Host,
-			"hostname": u.Hostname(),
-			"port":     u.Port(),
-			"pathname": u.Path,
-			"search":   search,
-			"hash":     u.Fragment,
-			"url":      u.String(),
-			"href":     u.String(),
-			"firstChild": map[string]interface{}{
-				"protocol": protocol,
-				"host":     u.Host,
-				"hostname": u.Hostname(),
-				"port":     u.Port(),
-				"pathname": u.Path,
-				"search":   search,
-				"hash":     u.Fragment,
-				"url":      u.String(),
-				"href":     u.String(),
-			},
+		if page == data.TotalPages {
+			break
 		}
 	}
+	return results, nil
+}
 
-	location := map[string]interface{}{
-		"href": targetUrl,
-	}
-
-	document := map[string]interface{}{
-		"cookie":   "",
-		"location": location,
-
-		// 一个特殊的处理逻辑
-		"createElement": func(args ...interface{}) map[string]interface{} {
-			return urlParser()
-		},
-	}
-
-	window := map[string]interface{}{
-		"navigator": map[string]interface{}{
-			"userAgent": client.Headers.Get("User-Agent"),
-		},
-		"location": location,
-		"document": document,
-	}
-
-	loop := eventloop.NewEventLoop()
-	defer loop.StopNoWait()
-	go func() {
-		<-ctx.Done()
-		loop.StopNoWait()
-	}()
-
-	loop.Run(func(vm *goja.Runtime) {
-		globals := vm.GlobalObject()
-		_ = globals.Set("window", window)
-		_ = globals.Set("document", document)
-		_ = globals.Set("location", location)
-	})
-	_, scripts, err := getScriptContent()
+func (a *AVDCrawler) fetchPage(ctx context.Context, page int) (*avdPage, error) {
+	endpoint := fmt.Sprintf("%s/api/v1/vulns/high-risk?page=%d&size=%d", avdSite, page, avdPageSize)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-
-	loop.Run(func(runtime *goja.Runtime) {
-		_, err = runtime.RunScript("waf1.js", scripts)
-		if err != nil {
-			a.log.Error(err)
-		}
-	})
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "WatchVuln/2.7 (advisory notifications)")
+	resp, err := a.client.Do(req)
 	if err != nil {
-		return "", err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("AVD request failed")
 	}
-	href, ok := location["href"].(string)
-	if !ok || href == "" || href == targetUrl {
-		return "", fmt.Errorf("waf bypass failed")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("AVD HTTP %d", resp.StatusCode)
 	}
-	return href, nil
+	typ, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if typ != "application/json" {
+		return nil, errors.New("AVD expected JSON, received a non-JSON response (possible verification page)")
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, avdMaxBody+1))
+	if err != nil || len(body) > avdMaxBody {
+		return nil, errors.New("AVD unreadable or oversized response")
+	}
+	var result struct {
+		Code json.RawMessage `json:"code"`
+		Data avdPage         `json:"data"`
+	}
+	if err = json.Unmarshal(body, &result); err != nil {
+		return nil, errors.New("AVD invalid JSON schema")
+	}
+	switch strings.Trim(string(result.Code), `"`) {
+	case "0", "200", "OK", "SUCCESS":
+	default:
+		return nil, errors.New("AVD unsuccessful API response")
+	}
+	d := &result.Data
+	if d.Page != page || d.TotalPages < page || d.Size <= 0 || d.Size > avdPageSize || len(d.Items) == 0 || len(d.Items) > d.Size || (page < d.TotalPages && len(d.Items) < d.Size) {
+		return nil, errors.New("AVD empty or inconsistent page")
+	}
+	return d, nil
+}
+
+func (a *AVDCrawler) convert(row avdItem) (*VulnInfo, error) {
+	id := strings.TrimSpace(row.ID)
+	title := strings.TrimSpace(row.Title)
+	if title == "" {
+		title = strings.TrimSpace(row.TitleCN)
+	}
+	if title == "" {
+		title = strings.TrimSpace(row.TitleEN)
+	}
+	if !avdIDRegexp.MatchString(id) || title == "" {
+		return nil, errors.New("AVD missing identifier or title")
+	}
+	var level SeverityLevel
+	switch strings.ToLower(strings.TrimSpace(row.Severity)) {
+	case "critical", "严重":
+		level = Critical
+	case "high", "高危":
+		level = High
+	case "medium", "moderate", "中危":
+		level = Medium
+	case "low", "低危":
+		level = Low
+	default:
+		return nil, errors.New("AVD unrecognized severity")
+	}
+	cve := strings.ToUpper(strings.TrimSpace(row.CVE))
+	if !cveIDRegexp.MatchString(cve) {
+		cve = ""
+	}
+	date := avdDate(row.Release)
+	if date == "" {
+		return nil, errors.New("AVD missing or invalid disclosure date")
+	}
+	return &VulnInfo{UniqueKey: id, Title: title, CVE: cve, Severity: level, Disclosure: date, From: avdSite + "/vuln/" + id, Creator: a}, nil
+}
+
+func avdDate(raw json.RawMessage) string {
+	s := string(bytes.Trim(raw, `"`))
+	const dateLayout = "2006-01-02"
+	for _, layout := range []string{dateLayout, "2006-01-02 15:04:05", time.RFC3339, "2006-01-02T15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.Format(dateLayout)
+		}
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 && (len(s) == 10 || len(s) == 13) {
+		if len(s) == 13 {
+			n /= 1000
+		}
+		return time.Unix(n, 0).In(time.FixedZone("UTC+8", 8*3600)).Format(dateLayout)
+	}
+	return ""
 }

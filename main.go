@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zema1/watchvuln/grab"
 	"github.com/zema1/watchvuln/push"
 	"gopkg.in/yaml.v3"
 
@@ -20,7 +21,7 @@ import (
 )
 
 var log = golog.Child("[main]")
-var Version = "v2.7.0"
+var Version = "v2.7.0-avd.1"
 
 func main() {
 	golog.Default.SetLevel("info")
@@ -43,6 +44,7 @@ func main() {
 	app.Version = Version
 
 	app.Flags = []cli.Flag{
+		&cli.BoolFlag{Name: "check-avd", Usage: "check one AVD page without opening a database or sending notifications"},
 		&cli.StringFlag{
 			Name:    "config",
 			Aliases: []string{"c"},
@@ -277,6 +279,15 @@ func main() {
 func Action(c *cli.Context) error {
 	ctx, cancel := signalCtx()
 	defer cancel()
+
+	if c.Bool("check-avd") {
+		items, err := grab.NewAVDCrawler().GetUpdate(ctx, 1)
+		if err != nil {
+			return errors.Wrap(err, "AVD check failed")
+		}
+		fmt.Printf("AVD check passed: %d records\n", len(items))
+		return nil
+	}
 
 	var config *ctrl.WatchVulnAppConfig
 	var err error

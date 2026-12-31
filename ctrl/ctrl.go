@@ -48,6 +48,7 @@ type WatchVulnApp struct {
 	db           *ent.Client
 	githubClient *github.Client
 	grabbers     []grab.Grabber
+	pendingInit  map[int]bool // Indices still waiting for a successful baseline.
 	prs          []*github.PullRequest
 }
 
@@ -140,7 +141,6 @@ func (w *WatchVulnApp) Run(ctx context.Context) error {
 
 	w.log.Infof("initialize local database..")
 	success, fail := w.initData(ctx)
-	w.grabbers = success
 	localCount, err := w.db.VulnInformation.Query().Count(ctx)
 	if err != nil {
 		return err
@@ -149,7 +149,7 @@ func (w *WatchVulnApp) Run(ctx context.Context) error {
 	if !*w.config.NoStartMessage {
 		providers := make([]*grab.Provider, 0, 10)
 		failed := make([]*grab.Provider, 0, 10)
-		for _, p := range w.grabbers {
+		for _, p := range success {
 			providers = append(providers, p.ProviderInfo())
 		}
 		for _, p := range fail {
@@ -351,87 +351,92 @@ func (w *WatchVulnApp) Close() {
 }
 
 func (w *WatchVulnApp) initData(ctx context.Context) ([]grab.Grabber, []grab.Grabber) {
-	var eg errgroup.Group
-	eg.SetLimit(len(w.grabbers))
-	var success []grab.Grabber
-	var fail []grab.Grabber
-	for _, grabber := range w.grabbers {
-		gb := grabber
-		eg.Go(func() error {
-			source := gb.ProviderInfo()
-			w.log.Infof("start to init data from %s", source.Name)
-			initVulns, err := gb.GetUpdate(ctx, InitPageLimit)
-			if err != nil {
-				fail = append(fail, gb)
-				return errors.Wrap(err, source.Name)
-			}
-
-			for _, data := range initVulns {
-				if _, err = w.createOrUpdate(ctx, source, data); err != nil {
-					fail = append(fail, gb)
-					return errors.Wrap(errors.Wrap(err, data.String()), source.Name)
-				}
-			}
-			success = append(success, gb)
-			return nil
-		})
+	w.pendingInit = make(map[int]bool, len(w.grabbers))
+	for i := range w.grabbers {
+		w.pendingInit[i] = true
 	}
-	err := eg.Wait()
-	if err != nil {
-		w.log.Error(errors.Wrap(err, "init data"))
+	if _, err := w.collectUpdate(ctx); err != nil {
+		w.log.Error(err)
+	}
+
+	var success, fail []grab.Grabber
+	for i, gb := range w.grabbers {
+		if w.pendingInit[i] {
+			fail = append(fail, gb)
+		} else {
+			success = append(success, gb)
+		}
 	}
 	return success, fail
 }
 
 func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, error) {
-	var eg errgroup.Group
-	eg.SetLimit(len(w.grabbers))
-
-	var mu sync.Mutex
-	var newVulns []*grab.VulnInfo
-
-	for _, grabber := range w.grabbers {
-		gb := grabber
-		eg.Go(func() error {
-			source := gb.ProviderInfo()
-			dataChan, err := gb.GetUpdate(ctx, UpdatePageLimit)
-			if err != nil {
-				return errors.Wrap(err, gb.ProviderInfo().Name)
-			}
-			hasNewVuln := false
-			w.log.Infof("collected %d vulns from %s", len(dataChan), source.Name)
-
-			for _, data := range dataChan {
-				isNewVuln, err := w.createOrUpdate(ctx, source, data)
-				if err != nil {
-					return errors.Wrap(err, gb.ProviderInfo().Name)
-				}
-				if isNewVuln {
-					w.log.Infof("found new vuln: %s", data)
-					mu.Lock()
-					newVulns = append(newVulns, data)
-					mu.Unlock()
-					hasNewVuln = true
-				}
-			}
-
-			// 如果一整页漏洞都是旧的，说明没有更新，不必再继续下一页了
-			if !hasNewVuln {
-				return nil
-			}
-			return nil
-		})
+	// Fetch concurrently, but keep all database and baseline updates on the
+	// calling goroutine. A failing source must not cancel its peers.
+	type result struct {
+		index int
+		items []*grab.VulnInfo
+		err   error
 	}
-	err := eg.Wait()
-	return newVulns, err
+	results := make(chan result, len(w.grabbers))
+	for i, gb := range w.grabbers {
+		limit := UpdatePageLimit
+		if w.pendingInit[i] {
+			limit = InitPageLimit
+		}
+		go func(index int, g grab.Grabber) {
+			items, err := g.GetUpdate(ctx, limit)
+			results <- result{index, items, err}
+		}(i, gb)
+	}
+
+	var newVulns []*grab.VulnInfo
+	var failures *multierror.Error
+	for range w.grabbers {
+		r := <-results
+		source := w.grabbers[r.index].ProviderInfo()
+		initializing := w.pendingInit[r.index]
+		if r.err == nil {
+			for _, data := range r.items {
+				var isNew bool
+				isNew, r.err = w.createOrUpdate(ctx, source, data)
+				if r.err != nil {
+					break
+				}
+				if isNew && !initializing {
+					w.log.Infof("found new vuln: %s", data)
+					newVulns = append(newVulns, data)
+				}
+			}
+		}
+		if r.err != nil {
+			// Request errors may contain signed URLs or response bodies.
+			stage := "update"
+			if initializing {
+				stage = "initialization"
+			}
+			failures = multierror.Append(failures, fmt.Errorf("%s failed for %s (%T)", stage, source.Name, r.err))
+			continue
+		}
+		if initializing {
+			// A recovered source must seed its history before it can send alerts.
+			delete(w.pendingInit, r.index)
+			w.log.Infof("initialized %d vulns from %s", len(r.items), source.Name)
+		} else {
+			w.log.Infof("collected %d vulns from %s", len(r.items), source.Name)
+		}
+	}
+	return newVulns, failures.ErrorOrNil()
 }
 
 func (w *WatchVulnApp) createOrUpdate(ctx context.Context, source *grab.Provider, data *grab.VulnInfo) (bool, error) {
 	vuln, err := w.db.VulnInformation.Query().
 		Where(vulninformation.Key(data.UniqueKey)).
 		First(ctx)
-	// not exist
-	if err != nil {
+	if err != nil && !ent.IsNotFound(err) {
+		return false, err
+	}
+	if ent.IsNotFound(err) {
 		data.Reason = append(data.Reason, grab.ReasonNewCreated)
 		newVuln, err := w.db.VulnInformation.
 			Create().
@@ -452,6 +457,29 @@ func (w *WatchVulnApp) createOrUpdate(ctx context.Context, source *grab.Provider
 		}
 		w.log.Infof("vuln %s(%s) created from %s", newVuln.Title, newVuln.Key, source.Name)
 		return true, nil
+	}
+
+	// The AVD list does not include all fields saved by the old detail parser.
+	// Keep those values for both deduplication and future notification updates.
+	if source.Name == "aliyun-avd" {
+		if data.Description == "" {
+			data.Description = vuln.Description
+		}
+		if data.Solutions == "" {
+			data.Solutions = vuln.Solutions
+		}
+		if data.CVE == "" {
+			data.CVE = vuln.Cve
+		}
+		if data.Disclosure == "" {
+			data.Disclosure = vuln.Disclosure
+		}
+		if len(data.References) == 0 {
+			data.References = vuln.References
+		}
+		if len(data.Tags) == 0 {
+			data.Tags = vuln.Tags
+		}
 	}
 
 	// 如果一个漏洞之前是低危，后来改成了严重，这种可能也需要推送, 走一下高价值的判断逻辑
