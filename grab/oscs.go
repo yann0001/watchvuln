@@ -39,121 +39,75 @@ func (t *OSCSCrawler) ProviderInfo() *Provider {
 }
 
 func (t *OSCSCrawler) GetUpdate(ctx context.Context, pageLimit int) ([]*VulnInfo, error) {
-	pageCount, err := t.getPageCount(ctx)
-	if err != nil {
-		return nil, errors.Wrap(err, "get page count")
-	}
-	if pageCount == 0 {
-		return nil, fmt.Errorf("invalid page count")
-	}
-	if pageCount > pageLimit {
-		pageCount = pageLimit
-	}
+	items, _, err := t.GetUpdateWithLatest(ctx, pageLimit)
+	return items, err
+}
 
+// GetUpdateWithLatest uses the list's public_time, even for entries whose
+// detail is unavailable. The disclosure date in a detail has different semantics.
+func (t *OSCSCrawler) GetUpdateWithLatest(ctx context.Context, pageLimit int) ([]*VulnInfo, time.Time, error) {
+	var latest time.Time
 	var results []*VulnInfo
-	for i := 1; i <= pageCount; i++ {
-		select {
-		case <-ctx.Done():
-			return results, ctx.Err()
-		default:
-		}
-		pageResult, err := t.parsePage(ctx, i)
+	for page := 1; page <= pageLimit; page++ {
+		body, err := t.listPage(ctx, page)
 		if err != nil {
-			return results, err
+			return nil, time.Time{}, err
 		}
-		t.log.Debugf("got %d vulns from page %d", len(pageResult), i)
-		results = append(results, pageResult...)
-	}
-	return results, nil
-}
-
-func (t *OSCSCrawler) getPageCount(ctx context.Context) (int, error) {
-	var body oscsListResp
-	_, err := t.client.R().
-		SetBodyBytes(t.buildListBody(1, 10)).
-		SetContext(ctx).
-		AddRetryCondition(func(resp *req.Response, err error) bool {
+		for _, d := range body.Data.Data {
+			if d == nil || d.Mps == "" {
+				continue
+			}
+			if pub, err := time.Parse(time.RFC3339, d.PublicTime); err == nil && pub.After(latest) && !pub.After(time.Now().Add(5*time.Minute)) {
+				latest = pub
+			}
+			var tags []string
+			if d.IsPush == 1 {
+				tags = append(tags, "发布预警")
+			}
+			eventType := "公开漏洞"
+			switch d.IntelligenceType {
+			case 1:
+				eventType = "公开漏洞"
+			case 2:
+				eventType = "墨菲安全独家"
+			case 3:
+				eventType = "投毒情报"
+			}
+			tags = append(tags, eventType)
+			info, err := t.parseSingleVuln(ctx, d.Mps)
 			if err != nil {
-				return !errors.Is(err, context.Canceled)
+				if ctx.Err() != nil {
+					return nil, time.Time{}, ctx.Err()
+				}
+				t.log.Warn("OSCS detail unavailable")
+				continue
 			}
-			if err = resp.UnmarshalJson(&body); err != nil {
-				t.log.Warnf("unmarshal json error, %s", err)
-				return true
-			}
-			if body.Code != 200 || !body.Success {
-				t.log.Warnf("failed to get page count, msg: %s, retrying", body.Info)
-				return true
-			}
-			if body.Data.Total <= 0 {
-				t.log.Warnf("invalid total size %d, retrying", body.Data.Total)
-				return true
-			}
-			return false
-		}).
-		Post("https://www.oscs1024.com/oscs/v1/intelligence/list")
-	if err != nil {
-		return 0, err
+			info.Tags = tags
+			results = append(results, info)
+		}
+		if page*OSCSPageSize >= body.Data.Total {
+			break
+		}
 	}
-
-	total := body.Data.Total
-	if total <= 0 {
-		return 0, fmt.Errorf("failed to get total count, %v", body)
+	if len(results) == 0 {
+		return nil, time.Time{}, errors.New("OSCS returned no usable details")
 	}
-	pageCount := total / OSCSPageSize
-	if pageCount == 0 {
-		return 1, nil
-	}
-	if total%pageCount != 0 {
-		pageCount += 1
-	}
-	return pageCount, nil
+	return results, latest, nil
 }
 
-func (t *OSCSCrawler) parsePage(ctx context.Context, page int) ([]*VulnInfo, error) {
-	resp, err := t.client.R().
-		SetContext(ctx).
+func (t *OSCSCrawler) listPage(ctx context.Context, page int) (*oscsListResp, error) {
+	resp, err := t.client.R().SetContext(ctx).
 		SetBodyBytes(t.buildListBody(page, OSCSPageSize)).
 		Post("https://www.oscs1024.com/oscs/v1/intelligence/list")
 	if err != nil {
 		return nil, err
 	}
 	var body oscsListResp
-	if err = resp.UnmarshalJson(&body); err != nil {
-		return nil, err
+	if resp.StatusCode != 200 || resp.UnmarshalJson(&body) != nil || body.Code != 200 || !body.Success ||
+		body.Data.Total <= 0 || len(body.Data.Data) == 0 {
+		return nil, errors.New("invalid OSCS list response")
 	}
-	results := make([]*VulnInfo, 0, len(body.Data.Data))
-	for _, d := range body.Data.Data {
-		select {
-		case <-ctx.Done():
-			return results, nil
-		default:
-		}
-
-		var tags []string
-		if d.IsPush == 1 {
-			tags = append(tags, "发布预警")
-		}
-		eventType := "公开漏洞"
-		switch d.IntelligenceType {
-		case 1:
-			eventType = "公开漏洞"
-		case 2:
-			eventType = "墨菲安全独家"
-		case 3:
-			eventType = "投毒情报"
-		}
-		tags = append(tags, eventType)
-		info, err := t.parseSingeVuln(ctx, d.Mps)
-		if err != nil {
-			if !errors.Is(err, context.Canceled) {
-				t.log.Errorf("failed to parse %s, %s", d.Url, err)
-			}
-			continue
-		}
-		info.Tags = tags
-		results = append(results, info)
-	}
-	return results, nil
+	return &body, nil
 }
 
 func (t *OSCSCrawler) IsValuable(info *VulnInfo) bool {
@@ -169,10 +123,10 @@ func (t *OSCSCrawler) IsValuable(info *VulnInfo) bool {
 	return false
 }
 
-func (t *OSCSCrawler) parseSingeVuln(ctx context.Context, mps string) (*VulnInfo, error) {
+func (t *OSCSCrawler) parseSingleVuln(ctx context.Context, mps string) (*VulnInfo, error) {
 	resp, err := t.client.R().
 		SetContext(ctx).
-		SetBodyString(fmt.Sprintf(`{"vuln_no":"%s"}`, mps)).
+		SetBody(map[string]string{"vuln_no": mps}).
 		Post("https://www.oscs1024.com/oscs/v1/vdb/info")
 	if err != nil {
 		return nil, err
@@ -181,8 +135,8 @@ func (t *OSCSCrawler) parseSingeVuln(ctx context.Context, mps string) (*VulnInfo
 	if err = resp.UnmarshalJson(&respBody); err != nil {
 		return nil, err
 	}
-	if respBody.Code != 200 || !respBody.Success || len(respBody.Data) == 0 {
-		return nil, fmt.Errorf("response error %s", respBody.Info)
+	if resp.StatusCode != 200 || respBody.Code != 200 || !respBody.Success || len(respBody.Data) == 0 || respBody.Data[0] == nil || respBody.Data[0].VulnNo != mps {
+		return nil, errors.New("invalid OSCS detail response")
 	}
 	data := respBody.Data[0]
 	severity := Low
@@ -246,7 +200,7 @@ type oscsListResp struct {
 			Url              string        `json:"url"`
 			Mps              string        `json:"mps"`
 			IntelligenceType int           `json:"intelligence_type"`
-			PublicTime       time.Time     `json:"public_time"`
+			PublicTime       string        `json:"public_time"`
 			IsPush           int           `json:"is_push"`
 			IsPoc            int           `json:"is_poc"`
 			IsExp            int           `json:"is_exp"`

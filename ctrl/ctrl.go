@@ -424,9 +424,10 @@ func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, err
 	// Fetch concurrently, but keep all database and baseline updates on the
 	// calling goroutine. A failing source must not cancel its peers.
 	type result struct {
-		index int
-		items []*grab.VulnInfo
-		err   error
+		index  int
+		items  []*grab.VulnInfo
+		latest time.Time
+		err    error
 	}
 	results := make(chan result, len(w.grabbers))
 	for i, gb := range w.grabbers {
@@ -435,8 +436,8 @@ func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, err
 			limit = InitPageLimit
 		}
 		go func(index int, g grab.Grabber) {
-			items, err := g.GetUpdate(ctx, limit)
-			results <- result{index, items, err}
+			items, latest, err := grab.Fetch(ctx, g, limit)
+			results <- result{index, items, latest, err}
 		}(i, gb)
 	}
 
@@ -446,6 +447,7 @@ func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, err
 		r := <-results
 		source := w.grabbers[r.index].ProviderInfo()
 		initializing := w.pendingInit[r.index]
+		created := false
 		if r.err == nil {
 			for _, data := range r.items {
 				var isNew bool
@@ -465,12 +467,15 @@ func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, err
 					}
 				}
 				if isNew && !initializing {
+					if len(data.Reason) > 0 && data.Reason[0] == grab.ReasonNewCreated {
+						created = true
+					}
 					w.log.Infof("found new vuln: %s", data)
 					newVulns = append(newVulns, data)
 				}
 			}
 		}
-		if err := w.health.Source(source.Name, len(r.items), r.err == nil); err != nil {
+		if err := w.health.RecordSource(source.Name, len(r.items), r.err == nil, r.latest, created); err != nil {
 			w.log.Error(err)
 		}
 		if r.err != nil {

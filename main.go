@@ -46,6 +46,7 @@ func main() {
 
 	app.Flags = []cli.Flag{
 		&cli.BoolFlag{Name: "healthcheck", Usage: "read local scheduler health as JSON without opening a database or sending notifications"},
+		&cli.BoolFlag{Name: "check-oscs", Usage: "check OSCS publication freshness without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-avd", Usage: "check one AVD page without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-seebug", Usage: "check the Seebug RSS feed without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-venustech", Usage: "check the first Venustech page without opening a database or sending notifications"},
@@ -295,6 +296,7 @@ func Action(c *cli.Context) error {
 		flag, name string
 		newSource  func() grab.Grabber
 	}{
+		{"check-oscs", "OSCS", grab.NewOSCSCrawler},
 		{"check-avd", "AVD", grab.NewAVDCrawler},
 		{"check-seebug", "Seebug", grab.NewSeebugCrawler},
 		{"check-venustech", "Venustech", grab.NewVenustechCrawler},
@@ -303,7 +305,7 @@ func Action(c *cli.Context) error {
 			continue
 		}
 		checked = true
-		items, err := probe.newSource().GetUpdate(ctx, 1)
+		items, latest, err := grab.Fetch(ctx, probe.newSource(), 1)
 		if err != nil {
 			return errors.Wrap(err, probe.name+" check failed")
 		}
@@ -311,6 +313,13 @@ func Action(c *cli.Context) error {
 			return fmt.Errorf("%s check returned no records", probe.name)
 		}
 		fmt.Printf("%s check passed: %d records\n", probe.name, len(items))
+		if probe.flag == "check-oscs" {
+			stamp := "unknown"
+			if !latest.IsZero() {
+				stamp = latest.Format(time.RFC3339)
+			}
+			fmt.Printf("OSCS latest_public_at=%s freshness=%s\n", stamp, health.OSCSFreshness(&latest, time.Now()))
+		}
 		if probe.flag == "check-venustech" {
 			rated := 0
 			for _, item := range items {

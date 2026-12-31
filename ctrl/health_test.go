@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/zema1/watchvuln/grab"
 	"github.com/zema1/watchvuln/internal/health"
 	"github.com/zema1/watchvuln/push"
 )
@@ -77,4 +78,42 @@ func TestHealthUpdatesAndDelivery(t *testing.T) {
 	src.keys = []string{"private-next"}
 	app.collectAndPush(ctx)
 	check("healthy")
+}
+
+type timedSource struct {
+	scriptedSource
+	latest time.Time
+}
+
+func (s *timedSource) GetUpdateWithLatest(ctx context.Context, limit int) ([]*grab.VulnInfo, time.Time, error) {
+	items, err := s.GetUpdate(ctx, limit)
+	return items, s.latest, err
+}
+
+func TestHealthOSCSStaleResultsStillCollected(t *testing.T) {
+	ctx := context.Background()
+	s := &timedSource{scriptedSource: scriptedSource{name: "oscs", keys: []string{"old"}}, latest: time.Now().Add(-100 * 24 * time.Hour)}
+	app := newPollingApp(t, s)
+	setupHealth(t, app)
+	_, failed := app.initData(ctx)
+	require.Empty(t, failed)
+	check := func() string {
+		app.reportHealth(health.Waiting)
+		var out bytes.Buffer
+		require.NoError(t, health.Check(&out))
+		return out.String()
+	}
+	initial := check()
+	require.Contains(t, initial, `"freshness":"stale"`)
+	require.Contains(t, initial, `"status":"degraded"`)
+	require.NotContains(t, initial, `"last_new_at"`)
+	s.latest = time.Now()
+	s.keys = append(s.keys, "next")
+	got, err := app.collectUpdate(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	after := check()
+	require.Contains(t, after, `"last_new_at"`)
+	require.Contains(t, after, `"freshness":"fresh"`)
+	require.Contains(t, after, `"status":"healthy"`)
 }

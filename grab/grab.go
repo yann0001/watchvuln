@@ -3,6 +3,7 @@ package grab
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 type SeverityLevel string
@@ -52,6 +53,18 @@ type Grabber interface {
 	ProviderInfo() *Provider
 	GetUpdate(ctx context.Context, pageLimit int) ([]*VulnInfo, error)
 	IsValuable(info *VulnInfo) bool
+}
+
+// Fetch keeps the source publication time separate from the fetch time.
+// A zero timestamp means that there is no reliable publication time.
+func Fetch(ctx context.Context, g Grabber, limit int) ([]*VulnInfo, time.Time, error) {
+	if timed, ok := g.(interface {
+		GetUpdateWithLatest(context.Context, int) ([]*VulnInfo, time.Time, error)
+	}); ok {
+		return timed.GetUpdateWithLatest(ctx, limit)
+	}
+	items, err := g.GetUpdate(ctx, limit)
+	return items, time.Time{}, err
 }
 
 func MergeUniqueString(s1 []string, s2 []string) []string {
