@@ -1,6 +1,6 @@
 module github.com/zema1/watchvuln
 
-go 1.27
+go 1.26.12
 
 require (
 	entgo.io/ent v0.14.6
@@ -15,7 +15,7 @@ require (
 	github.com/hashicorp/go-multierror v1.1.1
 	github.com/imroc/req/v3 v3.61.0
 	github.com/jackc/pgx/v5 v5.14.1
-	github.com/kataras/golog v0.2.1
+	github.com/kataras/golog v0.1.15
 	github.com/larksuite/oapi-sdk-go/v2 v2.0.11
 	github.com/pkg/errors v0.9.1
 	github.com/stretchr/testify v1.12.1
