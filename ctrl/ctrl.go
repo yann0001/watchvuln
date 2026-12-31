@@ -25,6 +25,7 @@ import (
 	"github.com/zema1/watchvuln/ent/migrate"
 	"github.com/zema1/watchvuln/ent/vulninformation"
 	"github.com/zema1/watchvuln/grab"
+	"github.com/zema1/watchvuln/internal/health"
 	"github.com/zema1/watchvuln/push"
 )
 
@@ -44,6 +45,7 @@ type WatchVulnApp struct {
 	textPusher push.TextPusher
 	rawPusher  push.RawPusher
 
+	health       *health.Monitor
 	log          *golog.Logger
 	db           *ent.Client
 	githubClient *github.Client
@@ -139,6 +141,13 @@ func (w *WatchVulnApp) Run(ctx context.Context) error {
 		return nil
 	}
 
+	monitor, err := health.New(w.config.Version)
+	if err != nil {
+		return err
+	}
+	w.health = monitor
+	defer w.reportHealth(health.Stopped)
+
 	w.log.Infof("initialize local database..")
 	success, fail := w.initData(ctx)
 	localCount, err := w.db.VulnInformation.Query().Count(ctx)
@@ -185,22 +194,54 @@ func (w *WatchVulnApp) Run(ctx context.Context) error {
 
 	ticker := time.NewTicker(w.config.IntervalParsed)
 	defer ticker.Stop()
+	var pulse <-chan time.Time
+	if w.health != nil {
+		heartbeat := time.NewTicker(health.HeartbeatInterval)
+		defer heartbeat.Stop()
+		pulse = heartbeat.C
+	}
+	return w.schedule(ctx, ticker.C, pulse)
+}
+
+func (w *WatchVulnApp) reportHealth(phase string) {
+	if err := w.health.Publish(phase); err != nil {
+		w.log.Error(err)
+	}
+}
+
+// Heartbeats run on the scheduler, so a blocked collection cannot keep a
+// separate heartbeat goroutine alive and mask a stalled worker.
+func (w *WatchVulnApp) schedule(ctx context.Context, ticks, pulse <-chan time.Time) error {
+	sleeping := func(now time.Time) bool { return now.Hour() < 7 && !*w.config.NoSleep }
+	idle := func(now time.Time) {
+		if sleeping(now) {
+			w.reportHealth(health.Sleeping)
+		} else {
+			w.reportHealth(health.Waiting)
+		}
+	}
+
 	for {
 		w.prs = nil
+		idle(time.Now())
 		w.log.Infof("next checking at %s\n", time.Now().Add(w.config.IntervalParsed).Format("2006-01-02 15:04:05"))
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			hour := time.Now().Hour()
-			if hour >= 0 && hour < 7 && !*w.config.NoSleep {
-				// we must sleep in this time
-				w.log.Infof("sleeping..")
-				continue
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case now := <-pulse:
+				idle(now)
+			case <-ticks:
+				break wait
 			}
-			w.collectAndPush(ctx)
 		}
+		if sleeping(time.Now()) {
+			w.log.Infof("sleeping..")
+			continue
+		}
+		w.reportHealth(health.Collecting)
+		w.collectAndPush(ctx)
 	}
 }
 
@@ -210,6 +251,9 @@ func (w *WatchVulnApp) collectAndPush(ctx context.Context) {
 		w.log.Errorf("failed to get updates, %s", err)
 	}
 	w.log.Infof("found %d new vulns in this ticking", len(vulns))
+	if len(vulns) > 0 {
+		w.reportHealth(health.Pushing)
+	}
 	for _, v := range vulns {
 		if w.config.NoFilter || v.Creator.IsValuable(v) {
 			dbVuln, err := w.db.VulnInformation.Query().Where(vulninformation.Key(v.UniqueKey)).First(ctx)
@@ -311,21 +355,25 @@ func (w *WatchVulnApp) collectAndPush(ctx context.Context) {
 				if err := w.pushVuln(v); err == nil {
 					// 如果两种推送都成功，才标记为已推送
 					_, err = dbVuln.Update().SetPushed(true).Save(ctx)
+					w.health.Push(err == nil)
 					if err != nil {
 						w.log.Errorf("failed to save pushed %s status, %s", v.UniqueKey, err)
+					} else {
+						w.log.Infof("pushed %s successfully", v)
 					}
-					w.log.Infof("pushed %s successfully", v)
 					break
 				} else {
 					w.log.Errorf("failed to push %s, %s", v.UniqueKey, err)
 				}
 				i++
 				if i > w.config.PushRetryCount {
+					w.health.Push(false)
 					break
 				}
 				w.log.Infof("retry to push %s after 30s", v.UniqueKey)
 				time.Sleep(time.Second * 30)
 			}
+			w.reportHealth(health.Pushing)
 		} else {
 			w.log.Infof("skipped %s as not valuable", v)
 		}
@@ -408,6 +456,9 @@ func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, err
 					newVulns = append(newVulns, data)
 				}
 			}
+		}
+		if err := w.health.Source(source.Name, len(r.items), r.err == nil); err != nil {
+			w.log.Error(err)
 		}
 		if r.err != nil {
 			// Request errors may contain signed URLs or response bodies.

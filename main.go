@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zema1/watchvuln/grab"
+	"github.com/zema1/watchvuln/internal/health"
 	"github.com/zema1/watchvuln/push"
 	"gopkg.in/yaml.v3"
 
@@ -21,7 +22,7 @@ import (
 )
 
 var log = golog.Child("[main]")
-var Version = "v2.7.0-avd.1"
+var Version = "v2.7.0-avd.2"
 
 func main() {
 	golog.Default.SetLevel("info")
@@ -44,6 +45,7 @@ func main() {
 	app.Version = Version
 
 	app.Flags = []cli.Flag{
+		&cli.BoolFlag{Name: "healthcheck", Usage: "read local scheduler health as JSON without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-avd", Usage: "check one AVD page without opening a database or sending notifications"},
 		&cli.StringFlag{
 			Name:    "config",
@@ -277,6 +279,12 @@ func main() {
 }
 
 func Action(c *cli.Context) error {
+	if c.Bool("healthcheck") {
+		if err := health.Check(os.Stdout); err != nil {
+			return cli.Exit("", 1)
+		}
+		return nil
+	}
 	ctx, cancel := signalCtx()
 	defer cancel()
 
@@ -300,6 +308,7 @@ func Action(c *cli.Context) error {
 		return errors.Wrap(err, "failed to init config")
 	}
 
+	config.Version = Version
 	app, err := ctrl.NewApp(config)
 	if err != nil {
 		return errors.Wrap(err, "failed to create app")

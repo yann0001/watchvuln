@@ -26,4 +26,6 @@ WORKDIR /app
 COPY --from=builder /app/main /app/main
 
 ENV DINGDING_ACCESS_TOKEN="" DINGDING_SECRET="" WECHATWORK_KEY="" BARK_URL="" INTERVAL=30m
+ENV WATCHVULN_HEALTH_FILE=/tmp/watchvuln-health.json
+HEALTHCHECK --interval=1m --timeout=5s --start-period=5m --retries=3 CMD ["/app/main", "--healthcheck"]
 ENTRYPOINT ["/app/main"]
