@@ -9,24 +9,20 @@ import (
 )
 
 func TestKEV(t *testing.T) {
-	assert := require.New(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*300)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	grab := NewKEVCrawler()
-	vulns, err := grab.GetUpdate(ctx, 5)
-	assert.Nil(err)
-
-	count := 0
-	for _, v := range vulns {
-		t.Logf("get vuln info %s", v)
-		count++
-		assert.NotEmpty(v.UniqueKey)
-		assert.NotEmpty(v.Description)
-		assert.NotEmpty(v.Title)
-		assert.NotEmpty(v.Disclosure)
-		assert.NotEmpty(v.Severity)
-		assert.NotEmpty(v.References)
-
+	items, err := NewKEVCrawler().GetUpdate(ctx, 1)
+	require.NoError(t, err)
+	require.NotEmpty(t, items)
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		require.Equal(t, item.CVE+"_KEV", item.UniqueKey)
+		require.False(t, seen[item.UniqueKey])
+		seen[item.UniqueKey] = true
+		require.NotEmpty(t, item.Description)
+		require.NotEmpty(t, item.Title)
+		require.NotEmpty(t, item.Disclosure)
+		require.Equal(t, Critical, item.Severity)
 	}
-	assert.Equal(count, 50)
+	t.Logf("KEV catalog contains %d unique entries, latest addition %s", len(items), items[0].Disclosure)
 }

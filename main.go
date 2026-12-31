@@ -46,6 +46,7 @@ func main() {
 
 	app.Flags = []cli.Flag{
 		&cli.BoolFlag{Name: "healthcheck", Usage: "read local scheduler health as JSON without opening a database or sending notifications"},
+		&cli.BoolFlag{Name: "check-kev", Usage: "validate the complete KEV catalog without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-oscs", Usage: "check OSCS publication freshness without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-avd", Usage: "check one AVD page without opening a database or sending notifications"},
 		&cli.BoolFlag{Name: "check-seebug", Usage: "check the Seebug RSS feed without opening a database or sending notifications"},
@@ -296,6 +297,7 @@ func Action(c *cli.Context) error {
 		flag, name string
 		newSource  func() grab.Grabber
 	}{
+		{"check-kev", "KEV", grab.NewKEVCrawler},
 		{"check-oscs", "OSCS", grab.NewOSCSCrawler},
 		{"check-avd", "AVD", grab.NewAVDCrawler},
 		{"check-seebug", "Seebug", grab.NewSeebugCrawler},

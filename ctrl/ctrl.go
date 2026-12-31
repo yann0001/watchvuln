@@ -448,7 +448,17 @@ func (w *WatchVulnApp) collectUpdate(ctx context.Context) ([]*grab.VulnInfo, err
 		source := w.grabbers[r.index].ProviderInfo()
 		initializing := w.pendingInit[r.index]
 		created := false
-		if r.err == nil {
+		if r.err == nil && source.Name == "KEV" {
+			var additions []*grab.VulnInfo
+			additions, r.err = w.syncKEV(ctx, r.items)
+			if r.err == nil {
+				w.log.Infof("KEV catalog: %d entries, %d additions, baseline=%t", len(r.items), len(additions), initializing)
+				if !initializing {
+					created = len(additions) > 0
+					newVulns = append(newVulns, additions...)
+				}
+			}
+		} else if r.err == nil {
 			for _, data := range r.items {
 				var isNew bool
 				isNew, r.err = w.createOrUpdate(ctx, source, data)
