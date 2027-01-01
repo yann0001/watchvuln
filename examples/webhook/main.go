@@ -3,11 +3,12 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/zema1/watchvuln/grab"
-	"github.com/zema1/watchvuln/push"
 	"io"
 	"net/http"
 	"os"
+
+	"github.com/zema1/watchvuln/grab"
+	"github.com/zema1/watchvuln/push"
 )
 
 func main() {
@@ -33,55 +34,46 @@ type WebhookData struct {
 func handleWebhookData(writer http.ResponseWriter, request *http.Request) {
 	data, err := io.ReadAll(request.Body)
 	if err != nil {
-		fmt.Println(err)
-		writer.WriteHeader(500)
+		fmt.Println("failed to read webhook body")
+		writer.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-
-	// get message type
-	var wd WebhookData
-	if err := json.Unmarshal(data, &wd); err != nil {
-		writeErr(writer, err)
+	summary, err := webhookSummary(data)
+	if err != nil {
+		fmt.Println("invalid webhook data")
+		writer.WriteHeader(http.StatusInternalServerError)
+		writer.Write([]byte(err.Error()))
 		return
 	}
-	fmt.Println()
-
-	switch wd.Type {
-	case push.RawMessageTypeInitial:
-		fmt.Println("recv initial data:")
-		var msg push.InitialMessage
-		if err := json.Unmarshal(wd.Content, &msg); err != nil {
-			writeErr(writer, err)
-			return
-		}
-		fmt.Printf("msg: %s\n", string(wd.Content))
-		fmt.Printf("unmarshal: %+v\n", msg)
-	case push.RawMessageTypeText:
-		fmt.Println("recv text data:")
-		var msg push.TextMessage
-		if err := json.Unmarshal(wd.Content, &msg); err != nil {
-			writeErr(writer, err)
-			return
-		}
-		fmt.Printf("msg: %s\n", string(wd.Content))
-		//fmt.Printf("unmarshal: %+v\n", msg)
-	case push.RawMessageTypeVulnInfo:
-		fmt.Println("recv vuln data:")
-		var msg grab.VulnInfo
-		if err := json.Unmarshal(wd.Content, &msg); err != nil {
-			writeErr(writer, err)
-			return
-		}
-		fmt.Printf("msg: %s\n", string(wd.Content))
-		//fmt.Printf("unmarshal: %+v\n", msg)
-	default:
-		fmt.Println("recv unknown data:")
-		fmt.Println(string(data))
-	}
+	fmt.Println(summary)
 }
 
-func writeErr(writer http.ResponseWriter, err error) {
-	fmt.Println(err)
-	writer.WriteHeader(500)
-	writer.Write([]byte(err.Error()))
+// Only log fixed labels and counts. Webhook payloads may contain newlines or sensitive text.
+func webhookSummary(data []byte) (string, error) {
+	var wd WebhookData
+	if err := json.Unmarshal(data, &wd); err != nil {
+		return "", err
+	}
+	switch wd.Type {
+	case push.RawMessageTypeInitial:
+		var msg push.InitialMessage
+		if err := json.Unmarshal(wd.Content, &msg); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("recv initial data: providers=%d failed=%d", len(msg.Provider), len(msg.FailedProvider)), nil
+	case push.RawMessageTypeText:
+		var msg push.TextMessage
+		if err := json.Unmarshal(wd.Content, &msg); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("recv text data: bytes=%d", len(msg.Message)), nil
+	case push.RawMessageTypeVulnInfo:
+		var msg grab.VulnInfo
+		if err := json.Unmarshal(wd.Content, &msg); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("recv vuln data: references=%d", len(msg.References)), nil
+	default:
+		return "recv unknown data", nil
+	}
 }
