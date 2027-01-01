@@ -24,3 +24,4 @@ jobs:
       - run: go mod verify
       - run: go vet ./...
       - run: go test -race ./grab ./ctrl ./push ./internal/health -run '^(TestAVD|TestOSCSOffline|TestKEVOffline|TestChaitinOffline|TestSeebugOffline|TestVenustechOffline|TestSourceRecovery|TestSQLite|TestHealth|TestLarkCard)'
+      - run: go test -race ./examples/webhook
