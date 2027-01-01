@@ -172,3 +172,98 @@ func TestLarkCardDelivery(t *testing.T) {
 		})
 	}
 }
+
+func TestLarkCardRiskColorsAndReferences(t *testing.T) {
+	const id = "CVE-2099-12345"
+	const source = "https://stack.chaitin.com/vuldb/detail/example"
+	refs := []string{
+		"https://crates.io/crates/example",
+		"https://github.com/example/pkg/issues/1",
+		"https://github.com/example/pkg/issues/2",
+		"https://github.com/example/pkg/pull/3",
+		"https://github.com/example/pkg/releases/tag/v1",
+	}
+	creator := grab.NewChaitinCrawler()
+	for _, tc := range []struct {
+		severity grab.SeverityLevel
+		color    string
+	}{
+		{grab.Critical, "red"}, {grab.High, "orange"}, {grab.Medium, "yellow"}, {grab.Low, "blue"}, {"", "grey"},
+	} {
+		t.Run(tc.color, func(t *testing.T) {
+			v := &grab.VulnInfo{
+				Title: id, CVE: id, UniqueKey: "CT-123", Creator: creator, Severity: tc.severity,
+				Description: "示例组件。完整描述中含有 <at id=all></at> 和 **文字**。", From: source,
+				References: append(refs, refs[0], "  "+source+" ", "javascript:invalid"), GithubSearch: []string{refs[1]},
+			}
+			if tc.severity == grab.High {
+				v.CVSS3Base = "7.1"
+			}
+			card := larkVulnCard(v)
+			body, err := card.JSON()
+			require.NoError(t, err)
+			require.Contains(t, body, `"template":"`+tc.color+`"`)
+			require.Equal(t, 1, strings.Count(body, id))
+			require.NotContains(t, body, "漏洞通告")
+			require.Contains(t, body, `长亭编号\nCT-123`)
+			if tc.severity != "" {
+				require.Equal(t, string(tc.severity)+" · "+id, card.Header.Title.Content)
+				require.Contains(t, body, `长亭评级\n`+string(tc.severity))
+			}
+			if tc.severity == grab.High {
+				require.Contains(t, body, `CVSS v3 基础分\n7.1 / 10`)
+			} else {
+				require.NotContains(t, body, "CVSS")
+			}
+			var links, labels []string
+			var text string
+			for _, el := range card.Elements {
+				switch e := el.(type) {
+				case *lark.MessageCardAction:
+					require.Len(t, e.Actions, 3)
+					for _, b := range e.Actions {
+						button := b.(*lark.MessageCardEmbedButton)
+						links = append(links, *button.URL)
+						labels = append(labels, button.Text.Text())
+					}
+				case *lark.MessageCardDiv:
+					if e.Text != nil {
+						require.Equal(t, "plain_text", e.Text.Tag())
+						text = e.Text.Text()
+					}
+				}
+			}
+			require.Equal(t, v.Description, text)
+			require.Equal(t, append([]string{source}, refs...), links)
+			require.Equal(t, []string{"查看原文", "组件版本", "问题讨论", "问题讨论 2", "变更请求", "版本发布"}, labels)
+		})
+	}
+}
+
+func TestLarkCardDescriptionAndLimits(t *testing.T) {
+	v := &grab.VulnInfo{Title: "Example", Creator: grab.NewChaitinCrawler(), From: "https://example.invalid/item", Severity: grab.High}
+	card := larkVulnCard(v)
+	body, err := card.JSON()
+	require.NoError(t, err)
+	require.Contains(t, body, "暂未获取到漏洞描述")
+	v.DescriptionURL = "https://www.cve.org/CVERecord?id=CVE-2099-12345"
+	v.Description = "Published description"
+	v.References = []string{v.DescriptionURL, "https://github.com/test/pkg/commit/1", "https://github.com/test/pkg/security/advisories/example", "https://rustsec.org/advisories/example.html"}
+	card = larkVulnCard(v)
+	body, err = card.JSON()
+	require.NoError(t, err)
+	for _, needle := range []string{v.Description, v.DescriptionURL, "来自 CVE 记录", "安全公告", "代码提交", "RustSec 公告"} {
+		require.Equal(t, 1, strings.Count(body, needle), needle)
+	}
+	v.Description = strings.Repeat("&", 1000)
+	for i := 0; i < 40; i++ {
+		v.References = append(v.References, "https://example.invalid/?"+strings.Repeat("&", 430)+strings.Repeat("a", i))
+	}
+	card = larkVulnCard(v)
+	body, err = card.JSON()
+	require.NoError(t, err)
+	require.Less(t, len(body), 19*1024)
+	require.Contains(t, body, "条链接未展开")
+	require.Contains(t, body, v.From)
+	require.Contains(t, body, v.DescriptionURL)
+}
