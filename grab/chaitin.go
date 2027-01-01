@@ -2,6 +2,7 @@ package grab
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -22,8 +23,9 @@ var (
 )
 
 type ChaitinCrawler struct {
-	client *req.Client
-	log    *golog.Logger
+	client    *req.Client
+	cveClient *http.Client
+	log       *golog.Logger
 }
 
 func NewChaitinCrawler() Grabber {
@@ -34,6 +36,11 @@ func NewChaitinCrawler() Grabber {
 	c := &ChaitinCrawler{
 		log:    golog.Child("[chaitin]"),
 		client: client,
+		// Never forward the feed client's headers or follow arbitrary redirects.
+		cveClient: &http.Client{
+			Timeout:       3 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 	return c
 }
@@ -71,9 +78,19 @@ func (t *ChaitinCrawler) GetUpdate(ctx context.Context, pageLimit int) ([]*VulnI
 		start := len(results)
 		for _, d := range body.Data.List {
 			key := strings.TrimSpace(d.CtId)
+			var cveID string
+			if d.CveId != nil {
+				cveID = strings.ToUpper(strings.TrimSpace(*d.CveId))
+				if !cveIDRegexp.MatchString(cveID) {
+					cveID = ""
+				}
+			}
 			title := strings.TrimSpace(d.Title)
+			if alt := strings.TrimSpace(d.TitleEN); alt != "" && (title == "" || strings.EqualFold(title, cveID)) {
+				title = alt
+			}
 			if title == "" {
-				title = strings.TrimSpace(d.TitleEN)
+				title = cveID
 			}
 			if !chaitinKey.MatchString(key) || !chaitinDetailID.MatchString(d.Id) || title == "" {
 				return nil, fmt.Errorf("chaitin invalid identifier or title on page %d", i+1)
@@ -108,20 +125,18 @@ func (t *ChaitinCrawler) GetUpdate(ctx context.Context, pageLimit int) ([]*VulnI
 			}
 			var refs []string
 			if d.References != nil {
-				refs = strings.Split(*d.References, "\n")
-			}
-			var cveID string
-			if d.CveId != nil {
-				cveID = strings.ToUpper(strings.TrimSpace(*d.CveId))
-				if !cveIDRegexp.MatchString(cveID) {
-					cveID = ""
+				for _, line := range strings.Split(*d.References, "\n") {
+					if ref := strings.TrimSpace(line); ref != "" {
+						refs = append(refs, ref)
+					}
 				}
 			}
 			info := &VulnInfo{
 				UniqueKey:       key,
 				SourceCreatedAt: d.CreatedAt,
 				Title:           title,
-				Description:     d.Summary,
+				Description:     chaitinSummary(d.Summary, d.SummaryEN),
+				CVSS3Base:       chaitinBaseScore(d.CVSS3),
 				Severity:        severity,
 				CVE:             cveID,
 				Disclosure:      disclosureDate,
@@ -156,17 +171,19 @@ type ChaitinResp struct {
 		Next     string      `json:"next"`
 		Previous interface{} `json:"previous"`
 		List     []struct {
-			Id             string    `json:"id"`
-			Title          string    `json:"title"`
-			TitleEN        string    `json:"title_en"`
-			Summary        string    `json:"summary"`
-			Severity       string    `json:"severity"`
-			CtId           string    `json:"ct_id"`
-			CveId          *string   `json:"cve_id"`
-			References     *string   `json:"references"`
-			DisclosureDate *string   `json:"disclosure_date"`
-			CreatedAt      time.Time `json:"created_at"`
-			UpdatedAt      time.Time `json:"updated_at"`
+			Id             string          `json:"id"`
+			Title          string          `json:"title"`
+			TitleEN        string          `json:"title_en"`
+			Summary        string          `json:"summary"`
+			SummaryEN      string          `json:"summary_en"`
+			CVSS3          json.RawMessage `json:"cvss3"`
+			Severity       string          `json:"severity"`
+			CtId           string          `json:"ct_id"`
+			CveId          *string         `json:"cve_id"`
+			References     *string         `json:"references"`
+			DisclosureDate *string         `json:"disclosure_date"`
+			CreatedAt      time.Time       `json:"created_at"`
+			UpdatedAt      time.Time       `json:"updated_at"`
 		} `json:"list"`
 	} `json:"data"`
 	Code int `json:"code"`

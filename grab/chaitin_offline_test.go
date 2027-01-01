@@ -98,3 +98,88 @@ func TestChaitinOfflineRejectBadPages(t *testing.T) {
 		})
 	}
 }
+
+func TestChaitinOfflineAdvisoryDetails(t *testing.T) {
+	const row = `{"id":"example","ct_id":"CT-123","title":"CVE-2099-12345","title_en":"Advisory title","summary":"  ","summary_en":" English summary ","severity":"high","cve_id":"CVE-2099-12345","disclosure_date":"2099-01-01","references":" https://a.invalid/a\r\n\nhttps://b.invalid/b \n","cvss3":{"AV":"N","AC":"H","PR":"L","UI":"N","S":"U","C":"H","I":"H","A":"L","MAV":"L"}}`
+	c := chaitinFixture(t, 200, chaitinPage(2, row,
+		`{"id":"example2","ct_id":"CT-2","summary":" 中文优先 ","summary_en":"English","cve_id":"CVE-2099-2222","severity":"critical","disclosure_date":"2099-01-01","cvss3":"unknown"}`))
+	items, err := c.GetUpdate(context.Background(), 1)
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	require.Equal(t, "Advisory title", items[0].Title)
+	require.Equal(t, "English summary", items[0].Description)
+	require.Equal(t, []string{"https://a.invalid/a", "https://b.invalid/b"}, items[0].References)
+	require.Equal(t, "7.1", items[0].CVSS3Base)
+	require.Equal(t, "CVE-2099-2222", items[1].Title)
+	require.Equal(t, "中文优先", items[1].Description)
+	require.Empty(t, items[1].CVSS3Base)
+	require.Equal(t, Critical, items[1].Severity)
+}
+
+func TestChaitinOfflineBaseScore(t *testing.T) {
+	const full = `{"AV":"N","AC":"L","PR":"N","UI":"N","S":"U","C":"H","I":"H","A":"H"}`
+	changed := strings.Replace(full, `"S":"U"`, `"S":"C"`, 1)
+	for _, tc := range []struct{ raw, want string }{
+		{full, "9.8"},
+		{changed, "10.0"},
+		{strings.Replace(changed, `"PR":"N"`, `"PR":"H"`, 1), "9.1"},
+		{strings.ReplaceAll(full, `"H"`, `"N"`), "0.0"},
+		{strings.Replace(full, `"A":"H"`, `"A":"X"`, 1), ""},
+		{strings.Replace(full, `"AV":"N",`, "", 1), ""},
+		{strings.Replace(full, `"S":"U"`, `"S":"?"`, 1), ""},
+		{`null`, ""}, {`{}`, ""}, {`[]`, ""},
+	} {
+		require.Equal(t, tc.want, chaitinBaseScore([]byte(tc.raw)), tc.raw)
+	}
+}
+
+func TestChaitinOfflineMissingSummary(t *testing.T) {
+	const id = "CVE-2099-12345"
+	const record = `{"cveMetadata":{"cveId":"CVE-2099-12345","state":"PUBLISHED"},"containers":{"cna":{"descriptions":[{"lang":"en-US","value":" English "},{"lang":"zh-CN","value":" 中文 "}]}}}`
+	c := NewChaitinCrawler().(*ChaitinCrawler)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, body, want string
+		status           int
+	}{
+		{"published", record, "中文", 200},
+		{"English", strings.Replace(record, "中文", "暂无描述", 1), "English", 200},
+		{"mismatch", strings.Replace(record, id, "CVE-2099-4321", 1), "", 200},
+		{"rejected", strings.Replace(record, "PUBLISHED", "REJECTED", 1), "", 200},
+		{"oversize", record + strings.Repeat(" ", 1<<20), "", 200},
+		{"redirect", record, "", 302},
+		{"busy", record, "", 429},
+		{"invalid", "<html>", "", 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c.cveClient.Transport = avdRoundTrip(func(r *http.Request) (*http.Response, error) {
+				calls++
+				require.Equal(t, "https://cveawg.mitre.org/api/cve/"+id, r.URL.String())
+				require.Empty(t, r.Header.Get("Referer"))
+				_, bounded := r.Context().Deadline()
+				require.True(t, bounded)
+				resp := avdResponse(tc.status, "application/json", tc.body)
+				resp.Header.Set("Location", "https://redirect.invalid")
+				return resp, nil
+			})
+			v := &VulnInfo{CVE: id, Severity: Critical}
+			c.EnrichDescription(ctx, v)
+			require.Equal(t, 1, calls)
+			require.Equal(t, tc.want, v.Description)
+			require.Equal(t, Critical, v.Severity)
+			if tc.want == "" {
+				require.Empty(t, v.DescriptionURL)
+			} else {
+				require.Equal(t, "https://www.cve.org/CVERecord?id="+id, v.DescriptionURL)
+			}
+		})
+	}
+	c.cveClient.Transport = avdRoundTrip(func(*http.Request) (*http.Response, error) {
+		t.Fatal("unexpected lookup")
+		return nil, nil
+	})
+	for _, v := range []*VulnInfo{{CVE: id, Description: "Already available"}, {CVE: id + "/../secret"}, {CVE: "CVE-1-2"}, {}} {
+		c.EnrichDescription(ctx, v)
+	}
+}
