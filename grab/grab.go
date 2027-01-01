@@ -36,6 +36,8 @@ type VulnInfo struct {
 	From         string        `json:"from"`
 	Reason       []string      `json:"reason"`
 
+	CVSS3Base       string    `json:"-"` // Optional display metadata, not used for filtering.
+	DescriptionURL  string    `json:"-"` // Attribution for an alternative description.
 	Creator         Grabber   `json:"-"`
 	SourceCreatedAt time.Time `json:"-"` // Optional upstream creation time for overlapping pages.
 }

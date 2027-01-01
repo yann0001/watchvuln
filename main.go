@@ -22,7 +22,7 @@ import (
 )
 
 var log = golog.Child("[main]")
-var Version = "v2.7.0-avd.4"
+var Version = "v2.7.0-avd.5"
 
 func main() {
 	golog.Default.SetLevel("info")
@@ -318,11 +318,18 @@ func Action(c *cli.Context) error {
 		}
 		fmt.Printf("%s check passed: %d records\n", probe.name, len(items))
 		if probe.flag == "check-chaitin" {
-			var zhTitle, zhSummary, other int
+			var zhTitle, zhSummary, other, described, scored, references int
 			for _, v := range items {
 				if !v.Creator.IsValuable(v) {
 					continue
 				}
+				if v.Description != "" {
+					described++
+				}
+				if v.CVSS3Base != "" {
+					scored++
+				}
+				references += len(v.References)
 				switch {
 				case grab.ContainsChinese(v.Title):
 					zhTitle++
@@ -333,6 +340,7 @@ func Action(c *cli.Context) error {
 				}
 			}
 			fmt.Printf("Chaitin high_or_critical=%d zh_title=%d zh_summary_only=%d other=%d\n", zhTitle+zhSummary+other, zhTitle, zhSummary, other)
+			fmt.Printf("Chaitin high_or_critical_details descriptions=%d cvss3=%d references=%d\n", described, scored, references)
 		}
 		if probe.flag == "check-oscs" {
 			stamp := "unknown"

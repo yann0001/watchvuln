@@ -349,6 +349,11 @@ func (w *WatchVulnApp) collectAndPush(ctx context.Context) {
 					}
 				}
 			}
+			// Only look up missing descriptions for alerts that passed all filters.
+			// Do this once, outside the push retry loop.
+			if source, ok := v.Creator.(*grab.ChaitinCrawler); ok {
+				source.EnrichDescription(ctx, v)
+			}
 			w.log.Infof("Pushing %s", v)
 
 			// 默认重试3次，如果有多种推送方式，禁用重置机制，避免出现一个成功一个失败，重试的话，成功那个会被重复推送
@@ -356,7 +361,11 @@ func (w *WatchVulnApp) collectAndPush(ctx context.Context) {
 			for {
 				if err := w.pushVuln(v); err == nil {
 					// 如果两种推送都成功，才标记为已推送
-					_, err = dbVuln.Update().SetPushed(true).Save(ctx)
+					update := dbVuln.Update().SetPushed(true)
+					if v.DescriptionURL != "" {
+						update.SetDescription(v.Description)
+					}
+					_, err = update.Save(ctx)
 					w.health.Push(err == nil)
 					if err != nil {
 						w.log.Errorf("failed to save pushed %s status, %s", v.UniqueKey, err)
